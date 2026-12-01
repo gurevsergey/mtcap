@@ -29,13 +29,13 @@ without an answer shows up after three seconds. A line that repeats the previous
 
 ## Requirements
 
-- RouterOS 6.43+ with the `api` service enabled and reachable (`/ip service`), a user with
+- RouterOS 6.43+ with the `api-ssl` service configured with a server certificate and reachable (`/ip service`), a user with
   `api`, `read`, `write`, `sniff` and `test` policies
 - `dumpcap` (package `wireshark-cli`) and membership in the `wireshark` group
 - `wireshark` for the graphical view, or `tshark` for the terminal
 - optional: `fzf` for the menus; passwords are remembered in the desktop keyring (`secret-tool`)
   or, without one, in a file encrypted with `systemd-creds`
-- Rust 1.80+ to build
+- Rust 1.80+, pkg-config and OpenSSL development files to build
 
 No firewall rule is needed on the computer: the stream is read from the interface with `dumpcap`,
 before the host firewall sees it.
@@ -268,7 +268,13 @@ the TCP figures cannot be trusted then.
   switched between two ports of the bridge are seen on those ports: use `-i <port>` for them.
 - **Timestamps** are the arrival time at this computer; RouterOS puts no capture time into the
   stream. Order and seconds are right, microsecond latencies are not.
-- **Passwords** go over the plain API port unencrypted; use it on networks you trust.
+- **Router login** uses API-SSL (TLS 1.2 or newer) on port 8729 by default. The router certificate
+  must match the configured host or IP and chain to a trusted CA. For a private CA, set
+  `ca_file = "/path/to/router-ca.pem"` in the device section. Verification completes before
+  mtcap reads a password. Existing profiles with an explicit port retain that port and use TLS.
+  If a legacy deployment absolutely needs plain TCP, explicitly set both `port = 8728` and
+  `allow_plain_api = true` for that device and provide a separately protected channel.
+  The client warns before login. A failed TLS handshake never falls back to plaintext.
 
 ## License
 
