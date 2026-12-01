@@ -222,16 +222,20 @@ fn password_for(device: &Device) -> Result<(String, bool), String> {
     Ok((secret::prompt(&format!("password for {}@{}: ", device.user, device.host))?, false))
 }
 
-fn connect(device: &Device, password: &str) -> Result<Api, String> {
-    let mut api = Api::connect(&device.host, device.port)?;
+fn login(mut api: Api, device: &Device, password: &str) -> Result<Api, String> {
     api.login(&device.user, password).map_err(|e| format!("login to {} failed: {e}", device.name))?;
     Ok(api)
 }
 
+fn connect(device: &Device, password: &str) -> Result<Api, String> {
+    login(Api::connect(device)?, device, password)
+}
+
 /// Connects, asking for the password when needed and offering to remember it.
 fn open(device: &Device) -> Result<(Api, String), String> {
+    let transport = Api::connect(device)?;
     let (password, stored) = password_for(device)?;
-    let api = connect(device, &password).map_err(|e| {
+    let api = login(transport, device, &password).map_err(|e| {
         if stored { format!("{e} (the stored password was used; `mtcap forget {}` removes it)", device.name) } else { e }
     })?;
     if !stored && std::env::var_os("MTCAP_PASSWORD").is_none() && interactive()
@@ -1142,7 +1146,7 @@ fn run(opts: Opts) -> Result<(), String> {
             };
             let port = match arg(4) {
                 Some(p) => p.parse().map_err(|_| "the port must be a number")?,
-                None => 8728,
+                None => config::default_port(),
             };
             config::add_device(name, host, user, port)?;
             println!("added {name}; the password is asked at the first capture");

@@ -23,6 +23,10 @@ pub struct Device {
     pub user: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Use the legacy unencrypted API only when explicitly selected for this device.
+    #[serde(default)]
+    pub allow_plain_api: bool,
+    pub ca_file: Option<PathBuf>,
     /// Where the router should send the stream; defaults to our address on the API connection.
     pub stream_to: Option<String>,
     /// Source address of the stream, when it differs from `host`.
@@ -43,8 +47,8 @@ pub struct Preset {
     pub router: BTreeMap<String, String>,
 }
 
-fn default_port() -> u16 {
-    8728
+pub fn default_port() -> u16 {
+    8729
 }
 
 const TEMPLATE: &str = r#"# mtcap: devices and filter presets.
@@ -53,7 +57,8 @@ const TEMPLATE: &str = r#"# mtcap: devices and filter presets.
 # name = "home"
 # host = "192.168.88.1"
 # user = "admin"
-# port = 8728                  # optional, the plain API port
+# port = 8729                  # optional, the verified API-SSL port
+# ca_file = "/path/to/router-ca.pem"  # optional, for a private CA
 # stream_to = "192.168.88.10"  # optional: this computer's address as the router reaches it
 # source = "192.168.88.1"      # optional: the address the stream comes from, if not `host`
 #
@@ -194,7 +199,7 @@ mod tests {
             router = { filter-ip-address = "192.0.2.50/32" }
         "#;
         let config: Config = toml::from_str(text).unwrap();
-        assert_eq!(config.devices[0].port, 8728);
+        assert_eq!(config.devices[0].port, 8729);
         assert_eq!(config.devices[1].port, 18728);
         assert_eq!(config.presets[0].router["filter-ip-address"], "192.0.2.50/32");
     }

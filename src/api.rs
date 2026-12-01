@@ -1,5 +1,7 @@
-//! A minimal RouterOS API client (plain TCP, login method of RouterOS 6.43+).
+//! A minimal RouterOS API client (verified TLS by default, login method of RouterOS 6.43+).
 
+use crate::config::Device;
+use openssl::ssl::{SslConnector, SslMethod, SslVersion};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
@@ -7,8 +9,13 @@ use std::time::Duration;
 
 pub type Row = BTreeMap<String, String>;
 
+trait ApiStream: Read + Write + Send {}
+impl<T: Read + Write + Send> ApiStream for T {}
+
 pub struct Api {
-    stream: TcpStream,
+    stream: Box<dyn ApiStream>,
+    local: Option<IpAddr>,
+    peer: Option<IpAddr>,
 }
 
 pub fn encode_len(n: usize) -> Vec<u8> {
@@ -39,8 +46,15 @@ pub fn read_len(r: &mut impl Read) -> std::io::Result<usize> {
 }
 
 impl Api {
-    pub fn connect(host: &str, port: u16) -> Result<Api, String> {
-        let addr = (host, port)
+    pub fn connect(device: &Device) -> Result<Api, String> {
+        let host = device.host.as_str();
+        if device.allow_plain_api {
+            if device.ca_file.is_some() {
+                return Err("ca_file cannot be combined with allow_plain_api".into());
+            }
+            eprintln!("mtcap: WARNING: allow_plain_api is enabled for {}; the RouterOS password will be sent without TLS", device.name);
+        }
+        let addr = (host, device.port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {host}: {e}"))?
             .next()
@@ -50,16 +64,31 @@ impl Api {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_nodelay(true);
-        Ok(Api { stream })
+        let local = stream.local_addr().ok().map(|addr| addr.ip());
+        let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+        let stream: Box<dyn ApiStream> = if device.allow_plain_api {
+            Box::new(stream)
+        } else {
+            let tls_error = |e| format!("configure API-SSL: {e}");
+            let mut connector = SslConnector::builder(SslMethod::tls_client()).map_err(tls_error)?;
+            connector.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(tls_error)?;
+            if let Some(path) = &device.ca_file {
+                connector.set_ca_file(path).map_err(tls_error)?;
+            }
+            let tls = connector.build().connect(host, stream)
+                .map_err(|e| format!("API-SSL handshake with {host} failed: {e}"))?;
+            Box::new(tls)
+        };
+        Ok(Api { stream, local, peer })
     }
 
     /// Our address as the router sees it: the natural target for the stream.
     pub fn local_ip(&self) -> Option<IpAddr> {
-        self.stream.local_addr().ok().map(|a| a.ip())
+        self.local
     }
 
     pub fn peer_ip(&self) -> Option<IpAddr> {
-        self.stream.peer_addr().ok().map(|a| a.ip())
+        self.peer
     }
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<(), String> {
@@ -156,7 +185,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut api = Api { stream };
+            let mut api = Api { stream: Box::new(stream), local: None, peer: None };
             let login = api.read_sentence().unwrap();
             assert_eq!(login, ["/login", "=name=admin", "=password=secret"]);
             api.stream.write_all(&sentence(&["!done"])).unwrap();
@@ -167,7 +196,11 @@ mod tests {
             api.stream.write_all(&sentence(&["!trap", "=category=1", "=message=bad port"])).unwrap();
             api.stream.write_all(&sentence(&["!done"])).unwrap();
         });
-        let mut api = Api::connect("127.0.0.1", port).unwrap();
+        let device = Device {
+            name: "test".into(), host: "127.0.0.1".into(), user: "test".into(), port,
+            allow_plain_api: true, ca_file: None, stream_to: None, source: None,
+        };
+        let mut api = Api::connect(&device).unwrap();
         api.login("admin", "secret").unwrap();
         let rows = api.run(&["/tool/sniffer/print"]).unwrap();
         assert_eq!(rows.len(), 1);
