@@ -1,0 +1,36 @@
+name: mtcap
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: [1.85.0, stable]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal -c rustfmt -c clippy
+      - run: rustup override set ${{ matrix.toolchain }}
+      - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark libssl-dev pkg-config
+      - run: cargo fmt --check && cargo check --locked && cargo clippy --locked --all-targets && cargo test --locked
+      - run: cargo build --locked --release && python3 tests/api_tls.py target/release/mtcap && python3 tests/pcap.py target/release/mtcap && python3 -B tests/session.py target/release/mtcap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mtcap-linux-x86_64-${{ matrix.toolchain }}
+          path: target/release/mtcap
+  chr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      matrix:
+        ros: ['6.49.17', '7.18.2']
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 iproute2 libssl-dev pkg-config
+      - run: cargo build --locked
+      - run: curl -fsSLo "$RUNNER_TEMP/chr.zip" "https://download.mikrotik.com/routeros/${{ matrix.ros }}/chr-${{ matrix.ros }}.img.zip"
+      - run: python3 tests/chr.py target/debug/mtcap "$RUNNER_TEMP/chr.zip"

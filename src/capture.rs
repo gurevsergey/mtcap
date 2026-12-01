@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,12 @@ pub struct Frame {
 impl Frame {
     pub fn new(sec: u32, usec: u32, data: Vec<u8>) -> Frame {
         let orig = wire_len(&data);
-        Frame { sec, usec, data, orig }
+        Frame {
+            sec,
+            usec,
+            data,
+            orig,
+        }
     }
 }
 
@@ -52,44 +57,98 @@ struct Pieces {
     born: Instant,
 }
 
-/// IPv4 reassembly, just enough for one well-behaved sender.
+type FragmentKey = (u32, u32, u8, u16);
+const MAX_DATAGRAMS: usize = 64;
+const MAX_PARTS: usize = 128;
+const MAX_RECORD: usize = 262_144;
+const TTL: Duration = Duration::from_secs(5);
+
+#[derive(Default, Debug, Clone, serde::Serialize)]
+pub struct Quality {
+    pub accepted: u64,
+    pub dropped: u64,
+    pub invalid: u64,
+    pub expired: u64,
+}
+
 #[derive(Default)]
 pub struct Reassembler {
-    pending: HashMap<(u32, u16), Pieces>,
+    pending: HashMap<FragmentKey, Pieces>,
+    pub quality: Quality,
+    pub rate_exceeded: bool,
 }
 
 impl Reassembler {
-    fn add(&mut self, key: (u32, u16), offset: usize, more: bool, data: &[u8]) -> Option<Vec<u8>> {
-        if self.pending.len() > 64 {
-            self.pending.retain(|_, p| p.born.elapsed() < Duration::from_secs(5));
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub fn expire(&mut self) {
+        let before = self.pending.len();
+        self.pending.retain(|_, p| p.born.elapsed() < TTL);
+        self.quality.expired += (before - self.pending.len()) as u64;
+    }
+
+    fn invalid(&mut self) -> Option<Vec<u8>> {
+        self.quality.invalid += 1;
+        None
+    }
+
+    fn add(&mut self, key: FragmentKey, offset: usize, more: bool, data: &[u8]) -> Option<Vec<u8>> {
+        self.expire();
+        let end = offset + data.len();
+        if data.is_empty() || end > 65_515 || (more && data.len() % 8 != 0) {
+            self.pending.remove(&key);
+            return self.invalid();
         }
-        let entry = self.pending.entry(key).or_insert_with(|| Pieces { parts: Vec::new(), total: None, born: Instant::now() });
-        entry.parts.push((offset, data.to_vec()));
-        if !more {
-            entry.total = Some(offset + data.len());
-        }
-        let total = entry.total?;
-        entry.parts.sort_by_key(|(offset, _)| *offset);
-        let mut whole = Vec::with_capacity(total);
-        for (offset, part) in &entry.parts {
-            if *offset > whole.len() {
-                return None; // a hole: wait for the missing fragment
-            }
-            let skip = whole.len() - offset;
-            if skip < part.len() {
-                whole.extend_from_slice(&part[skip..]);
-            }
-        }
-        if whole.len() < total {
+        if self.pending.len() >= MAX_DATAGRAMS && !self.pending.contains_key(&key) {
+            self.quality.dropped += 1;
             return None;
         }
-        self.pending.remove(&key);
-        Some(whole)
+        let entry = self.pending.entry(key).or_insert_with(|| Pieces {
+            parts: Vec::new(),
+            total: None,
+            born: Instant::now(),
+        });
+        if entry.total.is_some_and(|last| end > last || !more)
+            || entry.parts.iter().any(|(start, bytes)| {
+                let previous_end = start + bytes.len();
+                (offset < previous_end && *start < end) || (!more && previous_end > end)
+            })
+        {
+            self.pending.remove(&key);
+            return self.invalid();
+        }
+        if entry.parts.len() >= MAX_PARTS {
+            self.pending.remove(&key);
+            self.quality.dropped += 1;
+            return None;
+        }
+        entry.parts.push((offset, data.to_vec()));
+        if !more {
+            entry.total = Some(end);
+        }
+        let total = entry.total?;
+        if entry.parts.iter().map(|(_, p)| p.len()).sum::<usize>() != total {
+            return None;
+        }
+        let mut pieces = self.pending.remove(&key)?;
+        pieces.parts.sort_by_key(|(start, _)| *start);
+        Some(
+            pieces
+                .parts
+                .into_iter()
+                .flat_map(|(_, data)| data)
+                .collect(),
+        )
     }
 }
 
 fn be16(b: &[u8], at: usize) -> Option<usize> {
-    Some(usize::from(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])))
+    Some(usize::from(u16::from_be_bytes([
+        *b.get(at)?,
+        *b.get(at + 1)?,
+    ])))
 }
 
 /// The UDP payload addressed to the TZSP port, if this Ethernet frame completes one.
@@ -104,34 +163,54 @@ pub fn outer_payload(frame: &[u8], reassembler: &mut Reassembler) -> Option<Vec<
     let ip = frame.get(at + 2..)?;
     let header = usize::from(ip.first()? & 0x0F) * 4;
     let total = be16(ip, 2)?;
-    if ip.first()? >> 4 != 4 || header < 20 || total < header || *ip.get(9)? != 17 {
+    if ip.len() < 20 || ip[0] >> 4 != 4 || header < 20 || total < header {
+        return reassembler.invalid();
+    }
+    if ip[9] != 17 {
         return None;
     }
-    let payload = ip.get(header..total.min(ip.len()))?;
+    if total > ip.len() {
+        return reassembler.invalid();
+    }
+    let payload = ip.get(header..total)?;
     let id = be16(ip, 4)? as u16;
     let flags = be16(ip, 6)?;
     let (more, offset) = (flags & 0x2000 != 0, (flags & 0x1FFF) * 8);
     let source = u32::from_be_bytes(ip.get(12..16)?.try_into().ok()?);
     let datagram = if more || offset > 0 {
-        reassembler.add((source, id), offset, more, payload)?
+        reassembler.add(
+            (
+                source,
+                u32::from_be_bytes(ip[16..20].try_into().ok()?),
+                ip[9],
+                id,
+            ),
+            offset,
+            more,
+            payload,
+        )?
     } else {
         payload.to_vec()
     };
     if be16(&datagram, 2)? != usize::from(TZSP_PORT) {
         return None;
     }
-    Some(datagram.get(8..)?.to_vec())
+    let len = be16(&datagram, 4)?;
+    if len != datagram.len() || len < 8 {
+        return reassembler.invalid();
+    }
+    Some(datagram[8..len].to_vec())
 }
 
 /// The Ethernet frame inside a TZSP packet.
 pub fn tzsp_inner(packet: &[u8]) -> Option<&[u8]> {
-    if *packet.first()? != 1 || be16(packet, 2)? != 1 {
+    if *packet.first()? != 1 || *packet.get(1)? != 0 || be16(packet, 2)? != 1 {
         return None; // not TZSP v1 carrying Ethernet
     }
     let mut at = 4;
     loop {
         match *packet.get(at)? {
-            0 => at += 1,               // padding
+            0 => at += 1,                     // padding
             1 => return packet.get(at + 1..), // end of tagged fields
             _ => at += 2 + usize::from(*packet.get(at + 1)?),
         }
@@ -140,24 +219,37 @@ pub fn tzsp_inner(packet: &[u8]) -> Option<&[u8]> {
 
 /// The interface the router's packets arrive on.
 pub fn interface_for(router: Ipv4Addr) -> Result<String, String> {
-    let out = Command::new("ip").args(["-o", "route", "get", &router.to_string()]).output()
+    let out = Command::new("ip")
+        .args(["-o", "route", "get", &router.to_string()])
+        .output()
         .map_err(|e| format!("cannot run ip: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut words = text.split_whitespace();
     words.find(|w| *w == "dev");
-    words.next().map(String::from).ok_or_else(|| format!("no route to {router}"))
+    words
+        .next()
+        .map(String::from)
+        .ok_or_else(|| format!("no route to {router}"))
 }
 
 pub struct Receiver {
     pub child: Child,
+    pub fragments: Arc<Mutex<Reassembler>>,
+    pub worker: std::thread::JoinHandle<()>,
     /// What dumpcap said on stderr, for error reports.
     pub log: Arc<Mutex<String>>,
 }
 
 /// Starts dumpcap and a thread that turns its output into inner frames on `tx`.
-pub fn spawn(interface: &str, source: Ipv4Addr, tx: Sender<Frame>) -> Result<Receiver, String> {
+pub fn spawn(
+    interface: &str,
+    source: Ipv4Addr,
+    tx: SyncSender<Frame>,
+    max_rate: u64,
+) -> Result<Receiver, String> {
     // the first fragment has the UDP header; the following ones match by their fragment offset
-    let filter = format!("src host {source} and (udp dst port {TZSP_PORT} or (ip[6:2] & 0x1fff != 0))");
+    let filter =
+        format!("src host {source} and (udp dst port {TZSP_PORT} or (ip[6:2] & 0x1fff != 0))");
     let mut child = Command::new("dumpcap")
         .args(["-q", "-P", "-i", interface, "-f", &filter, "-w", "-"])
         .stdin(Stdio::null())
@@ -175,35 +267,99 @@ pub fn spawn(interface: &str, source: Ipv4Addr, tx: Sender<Frame>) -> Result<Rec
         });
     }
     let stdout = child.stdout.take().ok_or("dumpcap has no stdout")?;
-    std::thread::spawn(move || {
-        let _ = pump(BufReader::new(stdout), &tx);
+    let fragments = Arc::new(Mutex::new(Reassembler::default()));
+    let shared = fragments.clone();
+    let worker = std::thread::spawn(move || {
+        pump(BufReader::new(stdout), &tx, &shared, max_rate);
     });
-    Ok(Receiver { child, log })
+    Ok(Receiver {
+        child,
+        log,
+        fragments,
+        worker,
+    })
 }
 
 /// Reads a classic pcap stream of the outer packets; sends the inner frames.
-fn pump(mut input: impl Read, tx: &Sender<Frame>) -> Option<()> {
+fn pump(mut input: impl Read, tx: &SyncSender<Frame>, state: &Mutex<Reassembler>, max_rate: u64) {
+    let bad = || {
+        state.lock().unwrap().quality.invalid += 1;
+    };
     let mut header = [0u8; 24];
-    input.read_exact(&mut header).ok()?;
-    let nanos = match u32::from_le_bytes(header[0..4].try_into().ok()?) {
+    if input.read_exact(&mut header).is_err() {
+        bad();
+        return;
+    }
+    let field = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+    let nanos = match field(&header, 0) {
         0xa1b2_c3d4 => false,
         0xa1b2_3c4d => true,
-        _ => return None,
+        _ => {
+            bad();
+            return;
+        }
     };
-    if u32::from_le_bytes(header[20..24].try_into().ok()?) != 1 {
-        return None; // only Ethernet link type
+    let snap = field(&header, 16) as usize;
+    if field(&header, 20) != 1 || snap == 0 {
+        bad();
+        return;
     }
-    let mut reassembler = Reassembler::default();
+    let mut window = Instant::now();
+    let mut received = 0u64;
     loop {
         let mut record = [0u8; 16];
-        input.read_exact(&mut record).ok()?;
-        let field = |i: usize| u32::from_le_bytes(record[i..i + 4].try_into().unwrap());
-        let mut packet = vec![0u8; field(8) as usize];
-        input.read_exact(&mut packet).ok()?;
-        let Some(payload) = outer_payload(&packet, &mut reassembler) else { continue };
-        let Some(inner) = tzsp_inner(&payload) else { continue };
-        let usec = if nanos { field(4) / 1000 } else { field(4) };
-        tx.send(Frame::new(field(0), usec, inner.to_vec())).ok()?;
+        match input.read(&mut record[..1]) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(_) => {
+                bad();
+                return;
+            }
+        }
+        if input.read_exact(&mut record[1..]).is_err() {
+            bad();
+            return;
+        }
+        let len = field(&record, 8) as usize;
+        if len > snap.min(MAX_RECORD) || len > field(&record, 12) as usize {
+            bad();
+            return;
+        }
+        if window.elapsed() >= Duration::from_secs(1) {
+            window = Instant::now();
+            received = 0;
+        }
+        received += u64::from(field(&record, 12));
+        if received > max_rate {
+            let mut r = state.lock().unwrap();
+            r.rate_exceeded = true;
+            r.quality.dropped += 1;
+            return;
+        }
+        let mut packet = vec![0; len];
+        if input.read_exact(&mut packet).is_err() {
+            bad();
+            return;
+        }
+        let mut state = state.lock().unwrap();
+        let Some(payload) = outer_payload(&packet, &mut state) else {
+            continue;
+        };
+        let Some(inner) = tzsp_inner(&payload) else {
+            state.quality.invalid += 1;
+            continue;
+        };
+        let subsec = field(&record, 4);
+        let frame = Frame::new(
+            field(&record, 0),
+            if nanos { subsec / 1000 } else { subsec },
+            inner.to_vec(),
+        );
+        match tx.try_send(frame) {
+            Ok(()) => state.quality.accepted += 1,
+            Err(TrySendError::Full(_)) => state.quality.dropped += 1,
+            Err(TrySendError::Disconnected(_)) => return,
+        }
     }
 }
 
@@ -231,7 +387,7 @@ pub fn write_frame(out: &mut impl Write, frame: &Frame) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::sync_channel;
 
     /// Ethernet + IPv4 header in front of `payload`.
     fn ip_packet(id: u16, flags_offset: u16, payload: &[u8]) -> Vec<u8> {
@@ -263,7 +419,11 @@ mod tests {
     #[test]
     fn unwraps_a_whole_datagram() {
         let inner = b"inner ethernet frame";
-        let payload = outer_payload(&ip_packet(7, 0, &udp_tzsp(inner)), &mut Reassembler::default()).unwrap();
+        let payload = outer_payload(
+            &ip_packet(7, 0, &udp_tzsp(inner)),
+            &mut Reassembler::default(),
+        )
+        .unwrap();
         assert_eq!(tzsp_inner(&payload).unwrap(), inner);
     }
 
@@ -285,7 +445,11 @@ mod tests {
         // last, first, middle
         assert!(outer_payload(&ip_packet(9, (2960 / 8) as u16, c), &mut reassembler).is_none());
         assert!(outer_payload(&ip_packet(9, 0x2000, a), &mut reassembler).is_none());
-        let payload = outer_payload(&ip_packet(9, 0x2000 | (1480 / 8) as u16, b), &mut reassembler).unwrap();
+        let payload = outer_payload(
+            &ip_packet(9, 0x2000 | (1480 / 8) as u16, b),
+            &mut reassembler,
+        )
+        .unwrap();
         assert_eq!(tzsp_inner(&payload).unwrap(), &inner[..]);
         assert!(reassembler.pending.is_empty());
     }
@@ -310,13 +474,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_overlap_and_limits_fragment_memory() {
+        let mut r = Reassembler::default();
+        for id in 0..1000 {
+            r.add((1, 2, 17, id), 0, true, &[0; 8]);
+        }
+        assert_eq!(r.pending.len(), MAX_DATAGRAMS);
+        assert!(r.quality.dropped > 0);
+        r.add((1, 2, 17, 0), 0, true, &[0; 8]);
+        assert_eq!(r.quality.invalid, 1);
+        for p in r.pending.values_mut() {
+            p.born -= TTL;
+        }
+        r.expire();
+        assert_eq!(r.quality.expired, 63);
+    }
+
+    #[test]
     fn pumps_a_pcap_stream() {
         let mut stream = pcap_header();
         let packet = ip_packet(3, 0, &udp_tzsp(b"hello"));
         write_frame(&mut stream, &Frame::new(100, 5, packet)).unwrap();
-        let (tx, rx) = channel();
-        pump(&stream[..], &tx);
+        let (tx, rx) = sync_channel(2);
+        pump(
+            &stream[..],
+            &tx,
+            &Mutex::new(Reassembler::default()),
+            u64::MAX,
+        );
         let frame = rx.try_recv().unwrap();
-        assert_eq!((frame.sec, frame.usec, frame.data.as_slice()), (100, 5, &b"hello"[..]));
+        assert_eq!(
+            (frame.sec, frame.usec, frame.data.as_slice()),
+            (100, 5, &b"hello"[..])
+        );
     }
 }

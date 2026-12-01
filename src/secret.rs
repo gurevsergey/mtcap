@@ -7,7 +7,11 @@ use std::process::{Command, Stdio};
 fn keyring(args: &[&str], input: Option<&str>) -> Option<String> {
     let mut child = Command::new("secret-tool")
         .args(args)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -16,12 +20,18 @@ fn keyring(args: &[&str], input: Option<&str>) -> Option<String> {
         let _ = stdin.write_all(text.as_bytes());
     }
     let out = child.wait_with_output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches('\n')
+            .to_string()
+    })
 }
 
 /// Without a keyring the password is kept encrypted by systemd (bound to this machine and user).
 fn cred_file(device: &str) -> PathBuf {
-    crate::config::dir().join("credentials").join(format!("{device}.cred"))
+    crate::config::dir()
+        .join("credentials")
+        .join(format!("{device}.cred"))
 }
 
 fn creds(action: &str, device: &str, input: Option<&str>) -> Option<String> {
@@ -34,7 +44,11 @@ fn creds(action: &str, device: &str, input: Option<&str>) -> Option<String> {
         _ => cmd.arg(&file).arg("-"),
     };
     let mut child = cmd
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -43,20 +57,32 @@ fn creds(action: &str, device: &str, input: Option<&str>) -> Option<String> {
         let _ = stdin.write_all(text.as_bytes());
     }
     let out = child.wait_with_output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn lookup(device: &str) -> Option<String> {
     keyring(&["lookup", "service", "mtcap", "device", device], None)
         .filter(|p| !p.is_empty())
-        .or_else(|| cred_file(device).exists().then(|| creds("decrypt", device, None)).flatten())
+        .or_else(|| {
+            cred_file(device)
+                .exists()
+                .then(|| creds("decrypt", device, None))
+                .flatten()
+        })
         .filter(|p| !p.is_empty())
 }
 
 /// Where the password went, or None if nothing could keep it.
 pub fn store(device: &str, password: &str) -> Option<&'static str> {
     let label = format!("--label=mtcap: {device}");
-    if keyring(&["store", &label, "service", "mtcap", "device", device], Some(password)).is_some() {
+    if keyring(
+        &["store", &label, "service", "mtcap", "device", device],
+        Some(password),
+    )
+    .is_some()
+    {
         return Some("the keyring");
     }
     let file = cred_file(device);
@@ -73,7 +99,10 @@ pub fn forget(device: &str) {
 }
 
 fn tty_echo(on: bool) {
-    let _ = Command::new("stty").arg(if on { "echo" } else { "-echo" }).stdin(Stdio::inherit()).status();
+    let _ = Command::new("stty")
+        .arg(if on { "echo" } else { "-echo" })
+        .stdin(Stdio::inherit())
+        .status();
 }
 
 /// Reads a line from the terminal without echo.
