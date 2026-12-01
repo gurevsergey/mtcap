@@ -35,7 +35,7 @@ without an answer shows up after three seconds. A line that repeats the previous
 - `wireshark` for the graphical view, or `tshark` for the terminal
 - optional: `fzf` for the menus; passwords are remembered in the desktop keyring (`secret-tool`)
   or, without one, in a file encrypted with `systemd-creds`
-- Rust 1.80+, pkg-config and OpenSSL development files to build
+- Rust 1.85+, pkg-config and OpenSSL development files to build
 
 No firewall rule is needed on the computer: the stream is read from the interface with `dumpcap`,
 before the host firewall sees it.
@@ -78,7 +78,10 @@ mtcap stop home                # after a crash: stop the sniffer, restore its se
 | `--raw` | in the terminal, `tshark`'s own lines instead of the compact layout |
 | `--wide` | in the terminal, do not cut lines to the window width |
 | `--no-names` | in the terminal, addresses instead of host names |
-| `--force` | take over a running sniffer; ignore the router's CPU load |
+| `--takeover` | take over an unmanaged running sniffer |
+| `--override-cpu` | override the preflight CPU threshold |
+| `--max-bytes N`, `--max-rate N` | total PCAP bytes and receiver-side outer bytes/s (defaults 256 MiB and 16 MiB/s) |
+| `--rotate-bytes N` | start the next segment before the next record crosses this size; a single frame always stays together |
 
 ## Hosts
 
@@ -101,24 +104,23 @@ from a lease or the config. Any name, or a unique part of it, works in `--ip`.
 
 ## Connections, marks and routing tables
 
-The sniffer shows packets, not what the router decided about them. `mtcap conns <device>` asks
-the connection tracker instead: every connection open right now, its connection mark, and the
-routing table that mark leads to.
+Use `mtcap flows home --ip laptop` or `mtcap conns home --port 443`. The output includes original and reply endpoints, NAT and FastTrack flags where available, mangle rules in router order, routing rules, VRFs and candidate gateways. Conflicting rules and equal-cost routes remain visible. Rule predicates, chain traversal and per-packet ECMP selection can affect the actual path. Unsupported RouterOS menus and unavailable observations appear under `unknown`. ROS6 uses routing marks and older policy menus. IPv6 availability depends on the router release and enabled packages.
 
-```console
-$ mtcap conns home --ip laptop
-proto                   source   destination            where                  mark             table          state             bytes
-tcp               laptop:51020 → 140.82.112.4:443       US GitHub, Inc.        via-tunnel       to-tunnel      established     1.2 MiB
-udp               laptop:40112 → 192.168.88.2:53        -                      -                -              -                 310 B
+## Network and L2 diagnostics
+
+```sh
+mtcap doctor --check-deps
+mtcap doctor home --dst 192.0.2.42
+mtcap doctor home --src 192.0.2.1 --dst 192.0.2.42 --probe
+mtcap doctor trace.pcap --json
+mtcap l2 home
 ```
 
-`--ip` and `--port` narrow the list. The table is taken from the mangle rules that set a routing
-mark by connection mark; `-` means no such rule.
+Device diagnostics read interface counters, link negotiation, neighbors and matching route candidates. An explicit probe sends three ICMP echoes from the router. File diagnostics group DHCP stages by transaction ID and TCP flags by stream, with frame numbers and PMTU evidence. Address filters narrow visibility, including broadcast discovery. L2 diagnostics read bridge ports, effective VLAN membership, PVID, STP monitor, FDB, discovery and offload status. A PVID mismatch is a candidate for inspection.
 
 ## Changing the router
 
-The same connection can change things, so a finding does not need a second tool. Every change is
-printed and confirmed first (`--yes` skips the question).
+The same connection can change things, so a finding does not need a second tool. Changes default to a dry run. Use `--apply` to execute and confirm, or `--apply --yes` for unattended use.
 
 ```sh
 mtcap home dhcp make laptop                # keep the address the host has now (static lease)
@@ -143,16 +145,12 @@ Host names work in `src-address`, `dst-address` and `dhcp make`. Numbers come fr
 and are looked up again at the moment of the change, when the rule itself is shown for
 confirmation. What mtcap adds gets the comment `mtcap` unless `--comment` gives another.
 
-A rule or a route can cut the router off from the computer that added it. So a new rule or route
-is added disabled, a scheduler `mtcap-undo` that takes it back is put on the router, and only
-then it is enabled; mtcap removes the scheduler after it has logged in again. If it cannot, the
-router undoes the change within a minute. The same guards `fw on` and `fw off`. Removing an item
-and `run` are not guarded: they are only confirmed.
+Firewall and route changes accept a stable RouterOS ID such as `'*A'`. The client re-reads the selected object after confirmation. New entries start disabled. Enabling or disabling arms a session-specific scheduler rollback. The client checks a fresh API connection and every requested `--health <IP>` before it releases the rollback. Ambiguous replies retain the rollback. The `del` command disables the selected rule or route. Use `on` to restore it. DHCP actions use confirmation and raw `run` is an explicit API escape hatch without a scheduled rollback.
 
 ## Countries and owners
 
 `mtcap geoip` downloads two free databases (about 18 MB) into `~/.local/share/mtcap/geoip/`.
-With them the terminal view gets a `where` column, and `mtcap report` and `mtcap conns` name
+With them the terminal view gets a `where` column, and `mtcap conns` names
 the far end: country code and the owner of the address block. Lookups are local; no address
 leaves the computer. Run `mtcap geoip` again to refresh them, they are reissued monthly. The
 country is where the block is registered, which for large networks is not where the server is.
@@ -230,29 +228,32 @@ A `.pcap` file is binary: do not `cat` it. `mtcap show [file] [preset]` prints a
 the terminal the way a live one looks, the latest one by default; a preset filters the view, and
 `mtcap show | less -R` pages through a long one. Wireshark and `tshark -r` open the same files.
 
-`mtcap report [file]` reads a capture top-down, the way an analysis should go:
+### Reports, library and terminal menu
 
-- overview: packets, bytes on the wire, duration, rate
-- protocols and the largest conversations
-- TCP health: share of retransmissions, zero windows, who sends resets
-- DNS: failures, median and slowest answers
-- ICMP errors by kind, including "fragmentation needed"
-- findings: what of the above is out of the ordinary, in words
+```sh
+mtcap report trace.pcap --json
+mtcap tui
+mtcap captures search dns
+mtcap captures tag ~/captures/trace.pcap incident vlan
+mtcap captures export ~/captures/trace.pcap markdown
+mtcap captures open ~/captures/trace.pcap
+mtcap captures prune 30 10737418240       # preview retention and quota
+mtcap multi dns branch-a branch-b -t 60
+mtcap correlate ~/captures/multi-<session>/combined.pcapng --json
+```
 
-It also notices when a capture is full of duplicates, which happens without `-i`, and says that
-the TCP figures cannot be trusted then.
+Report aggregation reads tshark output one row at a time. It counts overlapping TCP retransmission flags once per frame, tracks IPv4/IPv6 conversations, ICMP errors and DNS replies observed in the capture. Short-window full-frame fingerprint matches are candidates for duplicate observation. Repeated transmissions alone do not localize loss. Conversation and DNS trackers have bounded cardinality. A saturated DNS tracker reports a lower bound. Counts for additional conversation keys are grouped together. The library export contains aggregate metrics suitable for sharing without addresses, DNS names, tags or payload.
+
+The terminal menu uses configured device and preset profiles. With fzf installed, type to filter and use the arrow keys and Enter to select. Capture runs in a separate process. Multi-router sessions require distinct TZSP source IPv4 addresses. PCAPNG interface names identify the configured routers. All points use arrival times from the same receiver clock. Transport jitter and clock error are unknown. Correlation compares TCP sequence and payload fingerprints across points and flags tuple changes that may include NAT.
+
+Structured reports, flows, doctor, L2, capture listings and correlation support `--json` with `schema_version: 1`. Exit status 0 indicates command success, 1 indicates an operation failure and 2 indicates an option parsing error. Generate shell completions with `mtcap completions bash|zsh|fish`.
 
 ## Safeguards
 
-- **Headers only** when nothing narrows the capture: less load on the router, no payload on disk.
-- **Time limit** of ten minutes unless `-t` says otherwise.
-- **CPU check.** A capture does not start when the router's CPU is above 80%, and stops when it
-  stays above 90%.
-- **Watchdog.** For the duration of the capture a scheduler entry `mtcap-watchdog` lives on the
-  router. `mtcap` keeps it wound up; if the computer disappears, within about two minutes it stops
-  the sniffer, switches streaming off and removes itself.
-- **Restore.** The settings changed on the router are saved in `~/.local/state/mtcap/` first and
-  put back afterwards; `mtcap stop <device>` or the next capture does it after a crash.
+- Unfiltered capture defaults to headers. The default time limit is ten minutes. Capture starts below 80% CPU and stops after two consecutive samples at or above 90%.
+- A private local session snapshot and a router scheduler lock identify the owner. Arming and verifying the watchdog precedes sniffer changes. If heartbeats stop, the scheduler stops the sniffer and switches streaming off after about two minutes. It retains ownership until recovery. Run `mtcap stop <device>` from the owning account to restore the snapshot after a crash. Legacy snapshots without an owner require manual inspection.
+- Managed capture/state directories use mode 0700. Newly created captures, JSON metadata and snapshots use 0600. Existing output files are protected against overwrite. PCAP can contain sensitive traffic, including application credentials. API TLS protects the control connection. TZSP payload travels unencrypted over UDP. Use a protected network or tunnel.
+- Receiver rate limits stop capture on excessive input. Queues and fragment memory are bounded. Local counters and an incomplete flag accompany each file. Network loss before the receiving host can remain invisible.
 
 ## Things to know
 
@@ -275,6 +276,22 @@ the TCP figures cannot be trusted then.
   If a legacy deployment absolutely needs plain TCP, explicitly set both `port = 8728` and
   `allow_plain_api = true` for that device and provide a separately protected channel.
   The client warns before login. A failed TLS handshake never falls back to plaintext.
+
+## Verification
+
+```sh
+cargo fmt --check
+cargo check --locked
+cargo clippy --all-targets --locked
+cargo test --locked
+cargo build --locked
+python3 tests/api_tls.py target/debug/mtcap
+python3 tests/pcap.py target/debug/mtcap --bench
+python3 -B tests/session.py target/debug/mtcap
+python3 tests/chr.py target/debug/mtcap /path/to/chr.img.zip
+```
+
+The CHR test boots a disposable snapshot in QEMU and exposes its API only on loopback. CI runs both CHR 6.49.17 and 7.18.2. It substitutes a local dumpcap stream to test watchdog expiry, SIGKILL recovery and guarded changes. The PCAP and two-router fixtures exercise frame decoding, reports, policy candidates and PCAPNG interface identity separately.
 
 ## License
 
