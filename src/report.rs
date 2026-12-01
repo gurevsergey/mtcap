@@ -1,238 +1,328 @@
-//! `mtcap report`: a top-down summary of a capture file, computed with tshark.
-
-use std::collections::HashMap;
+//! Streaming, bounded-memory summaries of saved captures.
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn fields(file: &Path, filter: &str, names: &[&str]) -> Result<Vec<Vec<String>>, String> {
-    let mut cmd = Command::new("tshark");
-    cmd.arg("-n").arg("-r").arg(file).args(["-T", "fields", "-E", "occurrence=f"]);
-    if !filter.is_empty() {
-        cmd.args(["-Y", filter]);
-    }
-    for name in names {
-        cmd.args(["-e", name]);
-    }
-    let out = cmd.output().map_err(|e| format!("cannot run tshark: {e}"))?;
-    if !out.status.success() && out.stdout.is_empty() {
-        return Err(format!("tshark: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| {
-            let mut row: Vec<String> = line.split('\t').map(String::from).collect();
-            row.resize(names.len(), String::new());
-            row
-        })
-        .collect())
-}
-
-fn set(value: &str) -> bool {
-    !matches!(value, "" | "0" | "False" | "false")
-}
-
-fn human(bytes: u64) -> String {
-    match bytes {
-        0..=1023 => format!("{bytes} B"),
-        1024..=1_048_575 => format!("{:.1} KiB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-    }
-}
-
-/// The most frequent keys, largest first.
-fn top<K: std::hash::Hash + Eq + Ord + Clone>(counts: &HashMap<K, u64>, n: usize) -> Vec<(K, u64)> {
-    let mut list: Vec<(K, u64)> = counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    list.truncate(n);
-    list
-}
-
-fn percent(part: u64, whole: u64) -> f64 {
-    if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 }
-}
+use std::process::{Command, Stdio};
 
 pub fn captures_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join("captures")
 }
 
 pub fn latest() -> Result<PathBuf, String> {
     let dir = captures_dir();
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
-        .map_err(|_| format!("no captures in {}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "pcap"))
+    let mut files: Vec<_> = crate::library::list(&dir)?
+        .into_iter()
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
         .collect();
     files.sort();
-    files.pop().map(|(_, p)| p).ok_or_else(|| format!("no captures in {}", dir.display()))
+    files
+        .pop()
+        .map(|(_, p)| p)
+        .ok_or_else(|| format!("no captures in {}", dir.display()))
 }
 
-pub fn run(file: Option<&str>) -> Result<(), String> {
-    let file = match file {
-        Some(f) => PathBuf::from(f),
-        None => latest()?,
-    };
-    if !file.exists() {
-        return Err(format!("no such file: {}", file.display()));
-    }
-    let mut findings: Vec<String> = Vec::new();
-    println!("{}", file.display());
+pub fn select(file: Option<&str>) -> Result<PathBuf, String> {
+    file.map_or_else(latest, |f| Ok(PathBuf::from(f)))
+}
 
-    // how it was captured, if mtcap left a note next to the file
-    let note: Option<serde_json::Value> =
-        std::fs::read_to_string(file.with_extension("json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    if let Some(note) = &note {
-        let text = |key: &str| note[key].as_str().unwrap_or("-").to_string();
-        println!("  device {}, preset {}, interface {}, router filter: {}{}",
-                 text("device"), text("preset"), text("interface"), text("router_filter"),
-                 if note["headers_only"].as_bool() == Some(true) { ", headers only" } else { "" });
+/// tshark diagnostics stay on stderr. A partial read or failing child invalidates the report.
+pub fn rows(
+    file: &Path,
+    filter: &str,
+    fields: &[&str],
+    mut accept: impl FnMut(&[&str]),
+) -> Result<(), String> {
+    let mut cmd = Command::new("tshark");
+    cmd.args(["-n", "-r"]).arg(file).args([
+        "-o",
+        "frame.generate_md5_hash:TRUE",
+        "-T",
+        "fields",
+        "-E",
+        "occurrence=f",
+    ]);
+    if !filter.is_empty() {
+        cmd.args(["-Y", filter]);
     }
+    for field in fields {
+        cmd.args(["-e", field]);
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start tshark: {e}"))?;
+    let read = (|| {
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line?;
+            let mut cells: Vec<_> = line.split('\t').collect();
+            cells.resize(fields.len(), "");
+            accept(&cells);
+        }
+        Ok::<(), std::io::Error>(())
+    })();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    read.map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "incomplete capture analysis: tshark exited with {status}"
+        ))
+    }
+}
 
-    // ---- overview, protocols, talkers: one pass
-    let rows = fields(&file, "", &["frame.time_epoch", "frame.len", "frame.protocols", "ip.src", "ip.dst", "ip.id"])?;
-    if rows.is_empty() {
-        println!("\nno packets");
+fn present(v: &str) -> bool {
+    !matches!(v, "" | "0" | "False" | "false")
+}
+
+const MAX_KEYS: usize = 8192;
+fn add(map: &mut HashMap<String, u64>, key: String, delta: u64) {
+    if map.len() < MAX_KEYS || map.contains_key(&key) {
+        *map.entry(key).or_default() += delta;
+    } else {
+        *map.entry("(additional keys)".into()).or_default() += delta;
+    }
+}
+
+fn top(map: HashMap<String, u64>, count: usize) -> Vec<(String, u64)> {
+    let mut pairs: Vec<_> = map.into_iter().collect();
+    pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    pairs.truncate(count);
+    pairs
+}
+
+pub fn summary(file: &Path) -> Result<Value, String> {
+    let fields = [
+        "frame.number",
+        "frame.time_epoch",
+        "frame.len",
+        "frame.protocols",
+        "ip.src",
+        "ipv6.src",
+        "ip.dst",
+        "ipv6.dst",
+        "frame.interface_id",
+        "frame.md5_hash",
+        "frame.cap_len",
+        "tcp.seq_raw",
+        "tcp.analysis.retransmission",
+        "tcp.analysis.fast_retransmission",
+        "tcp.analysis.spurious_retransmission",
+        "tcp.analysis.zero_window",
+        "tcp.flags.reset",
+        "dns.flags.response",
+        "dns.flags.rcode",
+        "dns.response_to",
+        "dns.time",
+        "dns.qry.name",
+        "icmp.type",
+        "icmp.code",
+        "icmpv6.type",
+        "icmpv6.code",
+        "tcp.stream",
+    ];
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
+    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut counts = BTreeMap::<&str, u64>::new();
+    let mut protocols = HashMap::new();
+    let mut conversations = HashMap::new();
+    let mut resets = HashMap::new();
+    let mut dns_errors = HashMap::new();
+    let mut slowest = Vec::<(u64, String)>::new();
+    let mut latency = BTreeMap::<u64, u64>::new();
+    let mut last_frames = VecDeque::<(String, String, f64, String)>::new();
+    let mut unanswered = std::collections::HashSet::<u64>::new();
+    let mut untracked = false;
+    let mut icmp = HashMap::new();
+    rows(file, "", &fields, |r| {
+        packets += 1;
+        let size = r[2].parse::<u64>().unwrap_or(0);
+        bytes += size;
+        let t = r[1].parse::<f64>().unwrap_or(0.0);
+        start = start.min(t);
+        end = end.max(t);
+        add(
+            &mut protocols,
+            r[3].rsplit(':')
+                .find(|p| *p != "data")
+                .unwrap_or("?")
+                .to_owned(),
+            1,
+        );
+        let src = if r[4].is_empty() { r[5] } else { r[4] };
+        let dst = if r[6].is_empty() { r[7] } else { r[6] };
+        if !src.is_empty() && !dst.is_empty() {
+            let (a, b) = if src <= dst { (src, dst) } else { (dst, src) };
+            add(&mut conversations, format!("{a} ↔ {b}"), size);
+        }
+        if !r[9].is_empty() && r[10] == r[2] {
+            if let Some((_, _, _, point)) = last_frames.iter().rev().find(|(hash, seq, time, _)| {
+                hash == r[9] && seq == r[11] && (t - time).abs() <= 0.002
+            }) {
+                let key = if !point.is_empty() && !r[8].is_empty() && point != r[8] {
+                    "matching_frames_distinct_interfaces"
+                } else {
+                    "matching_frames_same_or_unknown_interface"
+                };
+                *counts.entry(key).or_default() += 1;
+            }
+            if last_frames.len() >= 128 {
+                last_frames.pop_front();
+            }
+            last_frames.push_back((r[9].into(), r[11].into(), t, r[8].into()));
+        }
+        if !r[26].is_empty() {
+            *counts.entry("tcp_packets").or_default() += 1;
+        }
+        if r[12..15].iter().any(|v| present(v)) {
+            *counts.entry("tcp_retransmission_frames").or_default() += 1;
+        }
+        if present(r[15]) {
+            *counts.entry("tcp_zero_window").or_default() += 1;
+        }
+        if present(r[16]) {
+            add(&mut resets, src.into(), 1);
+            *counts.entry("tcp_resets").or_default() += 1;
+        }
+        if !r[17].is_empty() {
+            if present(r[17]) {
+                *counts.entry("dns_answers").or_default() += 1;
+                if let Ok(query) = r[19].parse::<u64>() {
+                    unanswered.remove(&query);
+                }
+                if present(r[18]) {
+                    *counts.entry("dns_failed_answers").or_default() += 1;
+                    add(&mut dns_errors, format!("{} rcode {}", r[21], r[18]), 1);
+                }
+                if let Ok(sec) = r[20].parse::<f64>() {
+                    let ms = (sec * 1000.0).round() as u64;
+                    *latency.entry(ms.min(60000)).or_default() += 1;
+                    slowest.push((ms, r[21].into()));
+                    slowest.sort_unstable_by(|a, b| b.cmp(a));
+                    slowest.truncate(3);
+                }
+            } else {
+                *counts.entry("dns_queries").or_default() += 1;
+                if unanswered.len() < MAX_KEYS {
+                    if let Ok(n) = r[0].parse() {
+                        unanswered.insert(n);
+                    }
+                } else {
+                    untracked = true;
+                }
+            }
+        }
+        if matches!(r[22], "3" | "5" | "11" | "12") || matches!(r[24], "1" | "2" | "3" | "4") {
+            add(
+                &mut icmp,
+                format!(
+                    "ICMP {}:{} ICMPv6 {}:{} from {src}",
+                    r[22], r[23], r[24], r[25]
+                ),
+                1,
+            );
+        }
+    })?;
+    let mut cumulative = 0;
+    let n: u64 = latency.values().sum();
+    let median = latency
+        .iter()
+        .find(|(_, v)| {
+            cumulative += **v;
+            cumulative >= n.div_ceil(2)
+        })
+        .map(|(k, _)| k);
+    let sidecar = std::fs::read_to_string(file.with_extension("json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(
+        json!({"schema_version":1, "packets":packets,"wire_bytes":bytes,"seconds":if packets==0 {0.0} else {end-start},
+        "capture_point":sidecar.as_ref().and_then(|v| v.get("interface")), "capture_incomplete":sidecar.as_ref().and_then(|v| v.get("incomplete")),
+        "counts":counts, "protocols":top(protocols,10),"conversations_bytes":top(conversations,8),
+        "reset_senders":top(resets,5),"icmp_errors":top(icmp,8),"dns_errors":top(dns_errors,5),
+        "dns_median_ms_capped_at_60000":median,"dns_slowest_ms":slowest,
+        "dns_queries_without_observed_reply":unanswered.len(),"dns_tracking_saturated":untracked}),
+    )
+}
+
+pub fn run(file: Option<&str>, json_mode: bool) -> Result<(), String> {
+    let file = select(file)?;
+    let v = summary(&file)?;
+    if json_mode {
+        println!("{v}");
         return Ok(());
     }
-    let times: Vec<f64> = rows.iter().filter_map(|r| r[0].parse().ok()).collect();
-    let duration = times.iter().cloned().fold(f64::MIN, f64::max) - times.iter().cloned().fold(f64::MAX, f64::min);
-    let bytes: u64 = rows.iter().filter_map(|r| r[1].parse::<u64>().ok()).sum();
-    let total = rows.len() as u64;
-    println!("\nOVERVIEW\n  {total} packets, {} on the wire, {:.1} s, {:.0} packets/s",
-             human(bytes), duration.max(0.0), if duration > 0.0 { total as f64 / duration } else { total as f64 });
-
-    let mut protocols: HashMap<String, u64> = HashMap::new();
-    let mut pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
-    let mut seen: HashMap<(String, String, String, String), u64> = HashMap::new();
-    let mut ip_packets = 0u64;
-    for r in &rows {
-        let last = r[2].rsplit(':').find(|p| *p != "data").unwrap_or("?");
-        *protocols.entry(last.to_string()).or_default() += 1;
-        if !r[3].is_empty() && !r[4].is_empty() {
-            ip_packets += 1;
-            let (a, b) = if r[3] <= r[4] { (&r[3], &r[4]) } else { (&r[4], &r[3]) };
-            let pair = pairs.entry((a.clone(), b.clone())).or_default();
-            pair.0 += 1;
-            pair.1 += r[1].parse::<u64>().unwrap_or(0);
-            *seen.entry((r[3].clone(), r[4].clone(), r[5].clone(), r[1].clone())).or_default() += 1;
+    println!(
+        "{}\nOVERVIEW  {} packets, {} wire bytes, {} s",
+        file.display(),
+        v["packets"],
+        v["wire_bytes"],
+        v["seconds"]
+    );
+    if let Some(point) = v["capture_point"].as_str() {
+        println!("  capture point: {point}");
+    }
+    if v["capture_incomplete"] == true {
+        println!("  incomplete capture");
+    }
+    let secs = v["seconds"].as_f64().unwrap_or_default();
+    if secs > 0.0 {
+        println!(
+            "  {:.1} packets/s",
+            v["packets"].as_u64().unwrap_or_default() as f64 / secs
+        );
+    }
+    let counts = &v["counts"];
+    let count = |key: &str| counts[key].as_u64().unwrap_or_default();
+    for (heading, key) in [
+        ("PROTOCOLS (frames)", "protocols"),
+        ("TOP CONVERSATIONS (wire bytes)", "conversations_bytes"),
+        ("RESET SENDERS", "reset_senders"),
+        ("ICMP ERRORS", "icmp_errors"),
+        ("DNS ERRORS", "dns_errors"),
+    ] {
+        if let Some(rows) = v[key].as_array().filter(|a| !a.is_empty()) {
+            println!("\\n{heading}");
+            for row in rows {
+                println!("  {:>10}  {}", row[1], row[0].as_str().unwrap_or("?"));
+            }
         }
     }
-    println!("\nPROTOCOLS");
-    for (name, count) in top(&protocols, 10) {
-        println!("  {name:14} {count:>8}  {:5.1}%", percent(count, total));
+    let tcp = count("tcp_packets");
+    if tcp > 0 {
+        let repeats = count("tcp_retransmission_frames");
+        println!("\\nTCP\\n  {tcp} packets, {repeats} suspected retransmissions ({:.2}%), {} zero windows, {} resets",100.0*repeats as f64 / tcp as f64,count("tcp_zero_window"),count("tcp_resets"));
     }
-    println!("\nTOP CONVERSATIONS");
-    let mut list: Vec<(&(String, String), &(u64, u64))> = pairs.iter().collect();
-    list.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
-    let shown: Vec<_> = list.into_iter().take(8).collect();
-    let ends: Vec<String> = shown.iter().flat_map(|((a, b), _)| [a.clone(), b.clone()]).collect();
-    let places = crate::geo::lookup(&ends);
-    for ((a, b), (count, size)) in shown {
-        let place = places.get(b).or_else(|| places.get(a)).map_or("", String::as_str);
-        println!("  {a:>15} ↔ {b:<15} {count:>7} packets  {:>10}  {place}", human(*size));
-    }
-    let repeats: u64 = seen.values().filter(|n| **n > 1).map(|n| n - 1).sum();
-    let duplicated = ip_packets > 20 && percent(repeats, ip_packets) > 25.0;
-    if duplicated {
-        findings.push(format!(
-            "{:.0}% of the packets are copies of one another: the capture saw them on several interfaces \
-             (bridge and its port). Capture with -i; the TCP figures below are inflated by this.",
-            percent(repeats, ip_packets)));
-    }
-
-    // ---- TCP health
-    let tcp = fields(&file, "tcp", &["tcp.stream", "tcp.analysis.retransmission", "tcp.analysis.fast_retransmission",
-                                    "tcp.analysis.zero_window", "tcp.flags.reset", "ip.src", "ip.dst", "tcp.srcport"])?;
-    if !tcp.is_empty() {
-        let n = tcp.len() as u64;
-        let count = |i: usize| tcp.iter().filter(|r| set(&r[i])).count() as u64;
-        let streams = tcp.iter().map(|r| r[0].as_str()).collect::<std::collections::HashSet<_>>().len();
-        let retransmitted = count(1) + count(2);
-        let (zero, resets) = (count(3), count(4));
-        println!("\nTCP\n  {n} packets in {streams} connections\n  retransmissions {retransmitted} ({:.2}%), zero windows {zero}, resets {resets}",
-                 percent(retransmitted, n));
-        let mut by_sender: HashMap<String, u64> = HashMap::new();
-        for r in tcp.iter().filter(|r| set(&r[4])) {
-            *by_sender.entry(format!("{}:{} → {}", r[5], r[7], r[6])).or_default() += 1;
+    if count("dns_queries") + count("dns_answers") > 0 {
+        println!(
+            "\\nDNS\\n  {} queries, {} answers, {} failed, {} without an observed reply{}",
+            count("dns_queries"),
+            count("dns_answers"),
+            count("dns_failed_answers"),
+            v["dns_queries_without_observed_reply"],
+            if v["dns_tracking_saturated"] == true {
+                " (lower bound)"
+            } else {
+                ""
+            }
+        );
+        if let Some(ms) = v["dns_median_ms_capped_at_60000"].as_u64() {
+            println!("  median {ms} ms (capped at 60 s)");
         }
-        for (who, count) in top(&by_sender, 5) {
-            println!("    reset {count:>4}×  {who}");
-        }
-        if !duplicated && n >= 200 && percent(retransmitted, n) > 2.0 {
-            findings.push(format!("{:.1}% of TCP packets are retransmissions: packets are being lost or badly delayed.", percent(retransmitted, n)));
-        }
-        if zero > 0 {
-            findings.push(format!("{zero} zero-window packets: a receiver cannot keep up, the sender is being held back."));
-        }
-        if resets > 0 && percent(resets, n) > 1.0 {
-            findings.push(format!("{resets} resets: connections are refused or cut; see who sends them above."));
+        for row in v["dns_slowest_ms"].as_array().into_iter().flatten() {
+            println!("  {} ms  {}", row[0], row[1].as_str().unwrap_or("?"));
         }
     }
-
-    // ---- DNS
-    let dns = fields(&file, "dns.flags.response == 1", &["dns.time", "dns.flags.rcode", "dns.qry.name"])?;
-    if !dns.is_empty() {
-        let mut delays: Vec<(f64, &str)> = dns.iter().filter_map(|r| Some((r[0].parse().ok()?, r[2].as_str()))).collect();
-        delays.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let failed: Vec<&Vec<String>> = dns.iter().filter(|r| set(&r[1])).collect();
-        print!("\nDNS\n  {} answers, {} failed", dns.len(), failed.len());
-        if let Some((median, _)) = delays.get(delays.len() / 2) {
-            print!(", median {:.0} ms, slowest {:.0} ms", median * 1000.0, delays.last().map_or(0.0, |d| d.0) * 1000.0);
-        }
-        println!();
-        for (delay, name) in delays.iter().rev().take(3).filter(|(d, _)| *d > 0.2) {
-            println!("    slow   {:>5.0} ms  {name}", delay * 1000.0);
-        }
-        let mut names: HashMap<String, u64> = HashMap::new();
-        for r in &failed {
-            *names.entry(format!("{} (rcode {})", r[2], r[1])).or_default() += 1;
-        }
-        for (name, count) in top(&names, 5) {
-            println!("    failed {count:>4}×  {name}");
-        }
-        let slow = delays.iter().filter(|(d, _)| *d > 0.5).count();
-        if slow > 0 {
-            findings.push(format!("{slow} DNS answers took longer than 0.5 s: slow name resolution feels like a slow network."));
-        }
-        if failed.len() * 5 > dns.len() && failed.len() > 3 {
-            findings.push(format!("{} of {} DNS answers are errors.", failed.len(), dns.len()));
-        }
+    let distinct = count("matching_frames_distinct_interfaces");
+    let same = count("matching_frames_same_or_unknown_interface");
+    if distinct + same > 0 {
+        println!("\\nMATCHING FULL FRAMES\\n  {distinct} across interfaces, {same} on the same or unknown interface");
     }
-
-    // ---- ICMP errors
-    let icmp = fields(&file, "icmp.type == 3 || icmp.type == 11 || icmp.type == 5", &["ip.src", "icmp.type", "icmp.code"])?;
-    if !icmp.is_empty() {
-        println!("\nICMP ERRORS");
-        let mut kinds: HashMap<String, u64> = HashMap::new();
-        for r in &icmp {
-            let what = match (r[1].as_str(), r[2].as_str()) {
-                ("3", "0") => "network unreachable",
-                ("3", "1") => "host unreachable",
-                ("3", "3") => "port unreachable",
-                ("3", "4") => "fragmentation needed (MTU)",
-                ("3", "13") => "administratively prohibited",
-                ("3", _) => "destination unreachable",
-                ("11", _) => "TTL exceeded",
-                _ => "redirect",
-            };
-            *kinds.entry(format!("{what} from {}", r[0])).or_default() += 1;
-        }
-        for (what, count) in top(&kinds, 6) {
-            println!("  {count:>5}×  {what}");
-        }
-        if icmp.iter().any(|r| r[1] == "3" && r[2] == "4") {
-            findings.push("\"fragmentation needed\" is being sent: an MTU problem on the path (typical for tunnels); check MSS clamping.".into());
-        }
-    }
-
-    println!("\nFINDINGS");
-    if findings.is_empty() {
-        println!("  nothing stands out");
-    }
-    for finding in findings {
-        println!("  • {finding}");
-    }
+    println!("Retransmission flags and repeated frame content are observations at the capture point. Loss location and the cause of repeats are unknown. DNS replies can fall outside the capture.");
     Ok(())
 }

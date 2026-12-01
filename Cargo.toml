@@ -2,7 +2,7 @@
 name = "mtcap"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Live packet capture from MikroTik routers into Wireshark: picks a device, starts sniffer streaming over the API, unwraps TZSP"
 license = "MIT"
 repository = "https://github.com/gurevsergey/mtcap"
