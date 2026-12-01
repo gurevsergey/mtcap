@@ -112,7 +112,7 @@ def run():
         a.fail_arm=False;a.cpu=99
         cli(*capture,expected=1)
         assert a.mutations==[]
-        sustained=cli("a","dns","--no-view","--override-cpu","-t","35",expected=1)
+        cli("a","dns","--no-view","--override-cpu","-t","35",expected=1)
         assert a.settings==initial and a.guard is None and "/tool/sniffer/start" in a.mutations
         a.cpu=10;a.disconnect=True
         cli(*capture,expected=1)
@@ -138,6 +138,12 @@ def run():
         flows=json.loads(cli("flows","a","--json"))
         assert flows["flows"][0]["inferred_table_candidates"]==["blue","red"]
         assert len(flows["candidate_routes_by_destination"]["203.0.113.1"])==2 and flows["vrf"]
+        a.table["/interface/bridge/print"]=[{"name":"br","vlan-filtering":"true"}]
+        a.table["/interface/bridge/port/print"]=[{"bridge":"br","interface":"ether1","pvid":"30"}]
+        a.table["/interface/bridge/vlan/print"]=[{"bridge":"br","vlan-ids":"10-20","current-untagged":"ether1"}]
+        assert "PVID 30" in json.loads(cli("l2","a","--json"))["inferred"][0]
+        a.table["/interface/bridge/port/print"][0]["pvid"]="20"
+        assert not json.loads(cli("l2","a","--json"))["inferred"]
         merged=Path(cli("multi","dns","a","b","-t","1").strip())
         meta=json.loads(merged.with_suffix(".json").read_bytes())
         assert len({p["session"] for p in meta["points"]})==2

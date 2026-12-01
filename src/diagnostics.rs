@@ -57,50 +57,64 @@ pub fn flows(opts: Opts) -> Result<(), String> {
     let mut flows = Vec::new();
     let mut rules = Vec::new();
     let mut candidates = BTreeMap::new();
+    let mut snapshots = BTreeMap::new();
+    let mut tracked = Vec::new();
     for family in ["ip", "ipv6"] {
         let path = |menu: &str| format!("/{family}/{menu}/print");
-        let connections = table(&mut api,&path("firewall/connection"),
-            "protocol,src-address,dst-address,src-port,dst-port,reply-src-address,reply-dst-address,reply-src-port,reply-dst-port,connection-mark,srcnat,dstnat,fasttrack,hw-offload,tcp-state,orig-bytes,repl-bytes",&mut unknown);
-        let mangle = table(&mut api,&path("firewall/mangle"),".id,chain,action,connection-mark,new-routing-mark,new-connection-mark,passthrough,disabled,src-address,dst-address,in-interface,out-interface,jump-target,protocol,routing-mark",&mut unknown);
-        let routes = table(&mut api,&path("route"),"dst-address,routing-table,routing-mark,active,gateway,immediate-gw,gateway-status,ecmp,distance",&mut unknown);
-        for row in connections {
-            let val = |key| row.get(key).map_or("", String::as_str);
-            let (src, sp) = endpoint(val("src-address"));
-            let (dst, dp) = endpoint(val("dst-address"));
-            if filter
-                .as_ref()
-                .is_some_and(|f| !address_fits(src, f) && !address_fits(dst, f))
-                || opts
-                    .src
-                    .is_some_and(|ip| src.parse::<IpAddr>().ok() != Some(ip))
-                || opts
-                    .dst
-                    .is_some_and(|ip| dst.parse::<IpAddr>().ok() != Some(ip))
-                || (!ports.is_empty()
-                    && ![sp, dp, val("src-port"), val("dst-port")]
-                        .iter()
-                        .any(|p| ports.contains(p)))
-            {
-                continue;
-            }
-            let mark = val("connection-mark");
-            let tables: Vec<_> = mangle
-                .iter()
-                .filter(|r| {
-                    r.get("disabled").is_none_or(|v| v != "true")
-                        && !mark.is_empty()
-                        && r.get("action").is_some_and(|v| v == "mark-routing")
-                        && r.get("connection-mark").is_some_and(|v| v == mark)
-                })
-                .filter_map(|r| r.get("new-routing-mark"))
-                .collect();
-            candidates
-                .entry(dst.to_owned())
-                .or_insert_with(|| json!(act::best_routes(&routes, dst)));
-            flows.push(json!({"observed":row,"source_name":names.get(src),"destination_name":names.get(dst),"inferred_table_candidates":tables}));
-        }
+        tracked.extend(table(&mut api,&path("firewall/connection"),
+            "protocol,src-address,dst-address,src-port,dst-port,reply-src-address,reply-dst-address,reply-src-port,reply-dst-port,connection-mark,srcnat,dstnat,fasttrack,hw-offload,tcp-state,orig-bytes,repl-bytes",&mut unknown));
+        let mangle=table(&mut api,&path("firewall/mangle"),".id,chain,action,connection-mark,new-routing-mark,new-connection-mark,passthrough,disabled,src-address,dst-address,in-interface,out-interface,jump-target,protocol,routing-mark",&mut unknown);
+        let routes=table(&mut api,&path("route"),"dst-address,routing-table,routing-mark,active,gateway,immediate-gw,gateway-status,ecmp,distance",&mut unknown);
         rules.push(json!({"family":family,"mangle_in_router_order":mangle}));
+        snapshots.insert(family, (mangle, routes));
     }
+    for row in tracked {
+        let val = |key| row.get(key).map_or("", String::as_str);
+        let (src, sp) = endpoint(val("src-address"));
+        let (dst, dp) = endpoint(val("dst-address"));
+        if filter
+            .as_ref()
+            .is_some_and(|f| !address_fits(src, f) && !address_fits(dst, f))
+            || opts
+                .src
+                .is_some_and(|ip| src.parse::<IpAddr>().ok() != Some(ip))
+            || opts
+                .dst
+                .is_some_and(|ip| dst.parse::<IpAddr>().ok() != Some(ip))
+            || (!ports.is_empty()
+                && ![sp, dp, val("src-port"), val("dst-port")]
+                    .iter()
+                    .any(|p| ports.contains(p)))
+        {
+            continue;
+        }
+        let family = if dst.parse::<std::net::Ipv6Addr>().is_ok() {
+            "ipv6"
+        } else {
+            "ip"
+        };
+        let (mangle, routes) = &snapshots[family];
+        let mark = val("connection-mark");
+        let tables: Vec<_> = mangle
+            .iter()
+            .filter(|r| {
+                r.get("disabled").is_none_or(|v| v != "true")
+                    && !mark.is_empty()
+                    && r.get("action").is_some_and(|v| v == "mark-routing")
+                    && r.get("connection-mark").is_some_and(|v| v == mark)
+            })
+            .filter_map(|r| r.get("new-routing-mark"))
+            .collect();
+        candidates
+            .entry(dst.to_owned())
+            .or_insert_with(|| json!(act::best_routes(routes, dst)));
+        let bytes = val("orig-bytes")
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_add(val("repl-bytes").parse::<u64>().unwrap_or(0));
+        flows.push(json!({"bytes":bytes,"observed":row,"source_name":names.get(src),"destination_name":names.get(dst),"inferred_table_candidates":tables}));
+    }
+    flows.sort_by_key(|r| std::cmp::Reverse(r["bytes"].as_u64().unwrap_or_default()));
     let routing_rules = table(
         &mut api,
         "/routing/rule/print",
@@ -124,6 +138,44 @@ pub fn flows(opts: Opts) -> Result<(), String> {
         &mut unknown,
     );
     let places = crate::geo::lookup(&candidates.keys().cloned().collect::<Vec<_>>());
+    if !opts.json && opts.positional.first().is_some_and(|s| s == "conns") {
+        println!("PROTO  ORIGINAL SOURCE → DESTINATION   REPLY SOURCE → DESTINATION   MARK   TABLE CANDIDATES   BYTES");
+        for flow in &flows {
+            let r = &flow["observed"];
+            let val = |k: &str| r[k].as_str().unwrap_or("?");
+            let endpoint_text = |address: &str, port: &str| {
+                let (ip, inline) = endpoint(val(address));
+                let name = if opts.no_names {
+                    ip
+                } else {
+                    names.get(ip).map_or(ip, String::as_str)
+                };
+                let p = r[port].as_str().unwrap_or(inline);
+                if p.is_empty() {
+                    name.into()
+                } else if name.contains(':') {
+                    format!("[{name}]:{p}")
+                } else {
+                    format!("{name}:{p}")
+                }
+            };
+            println!(
+                "{}  {} → {}   {} → {}   {}   {}   {}",
+                val("protocol"),
+                endpoint_text("src-address", "src-port"),
+                endpoint_text("dst-address", "dst-port"),
+                endpoint_text("reply-src-address", "reply-src-port"),
+                endpoint_text("reply-dst-address", "reply-dst-port"),
+                val("connection-mark"),
+                flow["inferred_table_candidates"],
+                flow["bytes"]
+            );
+        }
+        for reason in unknown {
+            eprintln!("unknown: {reason}");
+        }
+        return Ok(());
+    }
     output(
         json!({"schema_version":1,"places":places,"flows":flows,"mangle":rules,"routing_rules":routing_rules,"ros6_rules":legacy_rules,
         "vrf":vrfs,"candidate_routes_by_destination":candidates,"unknown":unknown}),
