@@ -53,6 +53,20 @@ def fixtures():
     yield ETH[:12]+b"\x86\xdd"+struct.pack("!IHBB",6<<28,len(payload),58,64)+v6+payload
 
 
+def section(interface_ids, packet):
+    def block(kind, content):
+        content += bytes(-len(content) % 4)
+        size = len(content) + 12
+        return struct.pack("<II", kind, size) + content + struct.pack("<I", size)
+
+    data = block(0x0a0d0d0a, struct.pack("<IHHq", 0x1a2b3c4d, 1, 0, -1))
+    for _ in range(max(interface_ids) + 1):
+        data += block(1, struct.pack("<HHI", 1, 0, 262144))
+    for ident in interface_ids:
+        data += block(6, struct.pack("<IIIII", ident, 0, 1, len(packet), len(packet)) + packet)
+    return data
+
+
 def run():
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
@@ -66,6 +80,33 @@ def run():
         report=json.loads(cli("report",file,"--json"))
         assert report["packets"]==len(packets) and report["counts"]["tcp_retransmission_frames"]==1,report
         assert report["dns_queries_without_observed_reply"]==1 and report["icmp_errors"],report
+        # Outer IPv6 conversations keep their own endpoints in an IPv4-in-IPv6 capture.
+        v6 = socket.inet_pton(socket.AF_INET6, "2001:db8::8") + socket.inet_pton(socket.AF_INET6, "2001:db8::9")
+        inner = ip(17, udp(32000, 32001, b"example"))
+        mixed = ETH[:12] + bytes.fromhex("86dd") + struct.pack("!IHBB", 6 << 28, len(inner), 4, 64) + v6 + inner
+        tunnel_file = root / "tunnel.pcap"
+        tunnel_file.write_bytes(HEADER + rec(mixed, 0))
+        tunnel_report = json.loads(cli("report", tunnel_file, "--json"))
+        assert tunnel_report["conversations_bytes"] == [["2001:db8::8 ↔ 2001:db8::9", len(mixed)]]
+        assert any(label=="ICMPv6 2:0 from 2001:db8::1" for label,_ in report["icmp_errors"])
+        assert report["capture_quality"] is None
+        text = cli("report", file)
+        assert "\nTCP\n" in text and "\\nTCP" not in text
+        identities = root / "sections.pcapng"
+        identities.write_bytes(section([0], packets[0]) + section([1, 0, 0], packets[0]))
+        counts = json.loads(cli("report", identities, "--json"))["counts"]
+        assert counts["matching_frames_distinct_interfaces"] == 2, counts
+        assert counts["matching_frames_same_or_unknown_interface"] == 1, counts
+        quoted = root / "quoted.pcap"
+        quoted.write_bytes(HEADER + rec(ETH + ip(1, bytes.fromhex("0303000000000000") + packets[5][14:]), 1))
+        control = json.loads(cli("report", quoted, "--json"))
+        assert control["counts"].get("dns_queries", 0) == 0 and control["icmp_errors"]
+        dns_query = packets[5][42:]
+        answer = dns_query[:2] + bytes.fromhex("8180") + dns_query[4:]
+        paired = root / "answered.pcap"
+        paired.write_bytes(HEADER + rec(packets[5], 0) + rec(ETH + ip(17, udp(53, 32000, answer), reply=True), 1))
+        paired_report = json.loads(cli("report", paired, "--json"))
+        assert paired_report["counts"]["dns_answers"] == 1 and paired_report["dns_queries_without_observed_reply"] == 0
         doctor=json.loads(cli("doctor",file,"--json"))["observed_counts_and_frame_numbers"]
         for stage in ["Discover","Offer","Request","ACK"]:
             assert any("DHCP "+stage in k for k in doctor),doctor
