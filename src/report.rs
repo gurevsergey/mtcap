@@ -95,6 +95,13 @@ fn top(map: HashMap<String, u64>, count: usize) -> Vec<(String, u64)> {
     pairs
 }
 
+struct RecentFrame {
+    hash: String,
+    sequence: String,
+    time: f64,
+    interface: Option<(u32, u32)>,
+}
+
 pub fn summary(file: &Path) -> Result<Value, String> {
     let fields = [
         "frame.number",
@@ -124,6 +131,7 @@ pub fn summary(file: &Path) -> Result<Value, String> {
         "icmpv6.type",
         "icmpv6.code",
         "tcp.stream",
+        "frame.section_number",
     ];
     let mut packets = 0u64;
     let mut bytes = 0u64;
@@ -135,7 +143,7 @@ pub fn summary(file: &Path) -> Result<Value, String> {
     let mut dns_errors = HashMap::new();
     let mut slowest = Vec::<(u64, String)>::new();
     let mut latency = BTreeMap::<u64, u64>::new();
-    let mut last_frames = VecDeque::<(String, String, f64, String)>::new();
+    let mut last_frames = VecDeque::<RecentFrame>::new();
     let mut unanswered = std::collections::HashSet::<u64>::new();
     let mut untracked = false;
     let mut icmp = HashMap::new();
@@ -154,17 +162,35 @@ pub fn summary(file: &Path) -> Result<Value, String> {
                 .to_owned(),
             1,
         );
-        let src = if r[4].is_empty() { r[5] } else { r[4] };
-        let dst = if r[6].is_empty() { r[7] } else { r[6] };
+        let network = r[3].split(':').find(|p| matches!(*p, "ip" | "ipv6"));
+        let (src, dst) = match network {
+            Some("ip") => (r[4], r[6]),
+            Some("ipv6") => (r[5], r[7]),
+            _ => ("", ""),
+        };
         if !src.is_empty() && !dst.is_empty() {
             let (a, b) = if src <= dst { (src, dst) } else { (dst, src) };
             add(&mut conversations, format!("{a} ↔ {b}"), size);
         }
         if !r[9].is_empty() && r[10] == r[2] {
-            if let Some((_, _, _, point)) = last_frames.iter().rev().find(|(hash, seq, time, _)| {
-                hash == r[9] && seq == r[11] && (t - time).abs() <= 0.002
-            }) {
-                let key = if !point.is_empty() && !r[8].is_empty() && point != r[8] {
+            let interface = r[27].parse().ok().zip(r[8].parse().ok());
+            let mut matching = last_frames
+                .iter()
+                .rev()
+                .filter(|previous| {
+                    previous.hash == r[9]
+                        && previous.sequence == r[11]
+                        && (t - previous.time).abs() <= 0.002
+                })
+                .peekable();
+            if matching.peek().is_some() {
+                let distinct = matching.any(|previous| match (interface, previous.interface) {
+                    (Some((section, id)), Some((old_section, old_id))) => {
+                        section == old_section && id != old_id
+                    }
+                    _ => false,
+                });
+                let key = if distinct {
                     "matching_frames_distinct_interfaces"
                 } else {
                     "matching_frames_same_or_unknown_interface"
@@ -174,7 +200,38 @@ pub fn summary(file: &Path) -> Result<Value, String> {
             if last_frames.len() >= 128 {
                 last_frames.pop_front();
             }
-            last_frames.push_back((r[9].into(), r[11].into(), t, r[8].into()));
+            last_frames.push_back(RecentFrame {
+                hash: r[9].into(),
+                sequence: r[11].into(),
+                time: t,
+                interface,
+            });
+        }
+        // A control message can include a copy of the triggering packet. Its
+        // TCP flags and DNS fields are not a second transport observation.
+        if let Some(protocol) = r[3].split(':').find(|p| matches!(*p, "icmp" | "icmpv6")) {
+            let error = match protocol {
+                "icmp" if matches!(r[22], "3" | "5" | "11" | "12") => {
+                    Some(format!("ICMP {}:{}", r[22], r[23]))
+                }
+                "icmpv6" if matches!(r[24], "1" | "2" | "3" | "4") => {
+                    Some(format!("ICMPv6 {}:{}", r[24], r[25]))
+                }
+                _ => None,
+            };
+            if let Some(mut label) = error {
+                let layers = r[3]
+                    .split(':')
+                    .take_while(|p| *p != protocol)
+                    .filter(|p| matches!(*p, "ip" | "ipv6"))
+                    .count();
+                if layers == 1 && !src.is_empty() {
+                    label.push_str(" from ");
+                    label.push_str(src);
+                }
+                add(&mut icmp, label, 1);
+                return;
+            }
         }
         if !r[26].is_empty() {
             *counts.entry("tcp_packets").or_default() += 1;
@@ -186,7 +243,17 @@ pub fn summary(file: &Path) -> Result<Value, String> {
             *counts.entry("tcp_zero_window").or_default() += 1;
         }
         if present(r[16]) {
-            add(&mut resets, src.into(), 1);
+            let layers = r[3]
+                .split(':')
+                .take_while(|p| *p != "tcp")
+                .filter(|p| matches!(*p, "ip" | "ipv6"))
+                .count();
+            let sender = if layers == 1 {
+                src
+            } else {
+                "(encapsulated sender unknown)"
+            };
+            add(&mut resets, sender.into(), 1);
             *counts.entry("tcp_resets").or_default() += 1;
         }
         if !r[17].is_empty() {
@@ -217,16 +284,6 @@ pub fn summary(file: &Path) -> Result<Value, String> {
                 }
             }
         }
-        if matches!(r[22], "3" | "5" | "11" | "12") || matches!(r[24], "1" | "2" | "3" | "4") {
-            add(
-                &mut icmp,
-                format!(
-                    "ICMP {}:{} ICMPv6 {}:{} from {src}",
-                    r[22], r[23], r[24], r[25]
-                ),
-                1,
-            );
-        }
     })?;
     let mut cumulative = 0;
     let n: u64 = latency.values().sum();
@@ -243,6 +300,7 @@ pub fn summary(file: &Path) -> Result<Value, String> {
     Ok(
         json!({"schema_version":1, "packets":packets,"wire_bytes":bytes,"seconds":if packets==0 {0.0} else {end-start},
         "capture_point":sidecar.as_ref().and_then(|v| v.get("interface")), "capture_incomplete":sidecar.as_ref().and_then(|v| v.get("incomplete")),
+        "capture_quality":sidecar.as_ref().and_then(|v|v.get("quality")), "quality_scope":sidecar.as_ref().and_then(|v|v.get("quality_scope")),
         "counts":counts, "protocols":top(protocols,10),"conversations_bytes":top(conversations,8),
         "reset_senders":top(resets,5),"icmp_errors":top(icmp,8),"dns_errors":top(dns_errors,5),
         "dns_median_ms_capped_at_60000":median,"dns_slowest_ms":slowest,
@@ -270,6 +328,22 @@ pub fn run(file: Option<&str>, json_mode: bool) -> Result<(), String> {
     if v["capture_incomplete"] == true {
         println!("  incomplete capture");
     }
+    if let Some(q) = v["capture_quality"].as_object() {
+        let scope = v["quality_scope"].as_str().unwrap_or("scope unspecified");
+        print!("  receiver ({scope}):");
+        for key in [
+            "accepted",
+            "dropped",
+            "invalid",
+            "expired",
+            "unfinished_datagrams",
+        ] {
+            if let Some(n) = q.get(key).and_then(Value::as_u64) {
+                print!(" {key}={n}");
+            }
+        }
+        println!();
+    }
     let secs = v["seconds"].as_f64().unwrap_or_default();
     if secs > 0.0 {
         println!(
@@ -287,7 +361,7 @@ pub fn run(file: Option<&str>, json_mode: bool) -> Result<(), String> {
         ("DNS ERRORS", "dns_errors"),
     ] {
         if let Some(rows) = v[key].as_array().filter(|a| !a.is_empty()) {
-            println!("\\n{heading}");
+            println!("\n{heading}");
             for row in rows {
                 println!("  {:>10}  {}", row[1], row[0].as_str().unwrap_or("?"));
             }
@@ -296,11 +370,11 @@ pub fn run(file: Option<&str>, json_mode: bool) -> Result<(), String> {
     let tcp = count("tcp_packets");
     if tcp > 0 {
         let repeats = count("tcp_retransmission_frames");
-        println!("\\nTCP\\n  {tcp} packets, {repeats} suspected retransmissions ({:.2}%), {} zero windows, {} resets",100.0*repeats as f64 / tcp as f64,count("tcp_zero_window"),count("tcp_resets"));
+        println!("\nTCP\n  {tcp} packets, {repeats} suspected retransmissions ({:.2}%), {} zero windows, {} resets",100.0*repeats as f64 / tcp as f64,count("tcp_zero_window"),count("tcp_resets"));
     }
     if count("dns_queries") + count("dns_answers") > 0 {
         println!(
-            "\\nDNS\\n  {} queries, {} answers, {} failed, {} without an observed reply{}",
+            "\nDNS\n  {} queries, {} answers, {} failed, {} without an observed reply{}",
             count("dns_queries"),
             count("dns_answers"),
             count("dns_failed_answers"),
@@ -321,7 +395,7 @@ pub fn run(file: Option<&str>, json_mode: bool) -> Result<(), String> {
     let distinct = count("matching_frames_distinct_interfaces");
     let same = count("matching_frames_same_or_unknown_interface");
     if distinct + same > 0 {
-        println!("\\nMATCHING FULL FRAMES\\n  {distinct} across interfaces, {same} on the same or unknown interface");
+        println!("\nMATCHING FULL FRAMES\n  {distinct} across interfaces, {same} on the same or unknown interface");
     }
     println!("Retransmission flags and repeated frame content are observations at the capture point. Loss location and the cause of repeats are unknown. DNS replies can fall outside the capture.");
     Ok(())

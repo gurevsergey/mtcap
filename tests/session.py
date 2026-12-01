@@ -129,6 +129,11 @@ def run():
             assert path.stat().st_mode & 0o777==0o600
             meta=path.with_suffix(".json")
             assert meta.stat().st_mode & 0o777==0o600 and json.loads(meta.read_bytes())["packets"]==1
+        segment_report = json.loads(cli("report", target, "--json"))
+        assert segment_report["quality_scope"] == "session"
+        assert segment_report["capture_quality"]["accepted"] == 4
+        assert segment_report["capture_quality"]["unfinished_datagrams"] == 0
+        assert segment_report["packets"] == 1 and segment_report["capture_incomplete"] is False
         assert (root/".local/state/mtcap").stat().st_mode & 0o777==0o700
         cli(*capture,"--max-rate","1","-w",root/"rate.pcap",expected=1)
         assert a.settings==initial and a.guard is None
