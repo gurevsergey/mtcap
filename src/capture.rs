@@ -53,6 +53,7 @@ pub fn wire_len(frame: &[u8]) -> u32 {
 
 struct Pieces {
     parts: Vec<(usize, Vec<u8>)>,
+    bytes: usize,
     total: Option<usize>,
     born: Instant,
 }
@@ -60,6 +61,7 @@ struct Pieces {
 type FragmentKey = (u32, u32, u8, u16);
 const MAX_DATAGRAMS: usize = 64;
 const MAX_PARTS: usize = 128;
+const MAX_FRAGMENT_BYTES: usize = 1024 * 1024;
 const MAX_RECORD: usize = 262_144;
 const TTL: Duration = Duration::from_secs(5);
 
@@ -69,6 +71,7 @@ pub struct Quality {
     pub dropped: u64,
     pub invalid: u64,
     pub expired: u64,
+    pub unfinished_datagrams: u64,
 }
 
 #[derive(Default)]
@@ -79,8 +82,12 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+    pub fn finish(&mut self, consumed: u64) -> Quality {
+        self.expire();
+        let mut quality = self.quality.clone();
+        quality.unfinished_datagrams = self.pending.len() as u64;
+        quality.dropped += quality.accepted.saturating_sub(consumed);
+        quality
     }
 
     pub fn expire(&mut self) {
@@ -105,8 +112,15 @@ impl Reassembler {
             self.quality.dropped += 1;
             return None;
         }
+        let buffered: usize = self.pending.values().map(|p| p.bytes).sum();
+        if buffered + data.len() > MAX_FRAGMENT_BYTES {
+            self.pending.remove(&key);
+            self.quality.dropped += 1;
+            return None;
+        }
         let entry = self.pending.entry(key).or_insert_with(|| Pieces {
             parts: Vec::new(),
+            bytes: 0,
             total: None,
             born: Instant::now(),
         });
@@ -124,12 +138,13 @@ impl Reassembler {
             self.quality.dropped += 1;
             return None;
         }
+        entry.bytes += data.len();
         entry.parts.push((offset, data.to_vec()));
         if !more {
             entry.total = Some(end);
         }
         let total = entry.total?;
-        if entry.parts.iter().map(|(_, p)| p.len()).sum::<usize>() != total {
+        if entry.bytes != total {
             return None;
         }
         let mut pieces = self.pending.remove(&key)?;
@@ -154,16 +169,21 @@ fn be16(b: &[u8], at: usize) -> Option<usize> {
 /// The UDP payload addressed to the TZSP port, if this Ethernet frame completes one.
 pub fn outer_payload(frame: &[u8], reassembler: &mut Reassembler) -> Option<Vec<u8>> {
     let mut at = 12;
-    while matches!(be16(frame, at)?, 0x8100 | 0x88A8) {
-        at += 4; // VLAN tags
+    loop {
+        match be16(frame, at) {
+            Some(0x8100 | 0x88A8) => at += 4,
+            Some(0x0800) => break,
+            Some(_) => return None,
+            None => return reassembler.invalid(),
+        }
     }
-    if be16(frame, at)? != 0x0800 {
-        return None;
+    let ip = &frame[at + 2..];
+    if ip.len() < 20 {
+        return reassembler.invalid();
     }
-    let ip = frame.get(at + 2..)?;
-    let header = usize::from(ip.first()? & 0x0F) * 4;
+    let header = usize::from(ip[0] & 0x0F) * 4;
     let total = be16(ip, 2)?;
-    if ip.len() < 20 || ip[0] >> 4 != 4 || header < 20 || total < header {
+    if ip[0] >> 4 != 4 || header < 20 || total < header {
         return reassembler.invalid();
     }
     if ip[9] != 17 {
@@ -192,6 +212,9 @@ pub fn outer_payload(frame: &[u8], reassembler: &mut Reassembler) -> Option<Vec<
     } else {
         payload.to_vec()
     };
+    if datagram.len() < 8 {
+        return reassembler.invalid();
+    }
     if be16(&datagram, 2)? != usize::from(TZSP_PORT) {
         return None;
     }
@@ -210,8 +233,8 @@ pub fn tzsp_inner(packet: &[u8]) -> Option<&[u8]> {
     let mut at = 4;
     loop {
         match *packet.get(at)? {
-            0 => at += 1,                     // padding
-            1 => return packet.get(at + 1..), // end of tagged fields
+            0 => at += 1,                                                       // padding
+            1 => return packet.get(at + 1..).filter(|inner| !inner.is_empty()), // end of tagged fields
             _ => at += 2 + usize::from(*packet.get(at + 1)?),
         }
     }
@@ -261,9 +284,10 @@ pub fn spawn(
     if let Some(mut stderr) = child.stderr.take() {
         let log = log.clone();
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            *log.lock().unwrap() = text;
+            let mut prefix = Vec::new();
+            let _ = stderr.by_ref().take(16384).read_to_end(&mut prefix);
+            *log.lock().unwrap() = String::from_utf8_lossy(&prefix).into_owned();
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         });
     }
     let stdout = child.stdout.take().ok_or("dumpcap has no stdout")?;
@@ -342,6 +366,11 @@ fn pump(mut input: impl Read, tx: &SyncSender<Frame>, state: &Mutex<Reassembler>
             return;
         }
         let mut state = state.lock().unwrap();
+        let subsec = field(&record, 4);
+        if subsec >= if nanos { 1_000_000_000 } else { 1_000_000 } {
+            state.quality.invalid += 1;
+            continue;
+        }
         let Some(payload) = outer_payload(&packet, &mut state) else {
             continue;
         };
@@ -349,7 +378,6 @@ fn pump(mut input: impl Read, tx: &SyncSender<Frame>, state: &Mutex<Reassembler>
             state.quality.invalid += 1;
             continue;
         };
-        let subsec = field(&record, 4);
         let frame = Frame::new(
             field(&record, 0),
             if nanos { subsec / 1000 } else { subsec },
@@ -488,6 +516,45 @@ mod tests {
         }
         r.expire();
         assert_eq!(r.quality.expired, 63);
+    }
+
+    #[test]
+    fn byte_budget_is_reusable_after_completion_and_expiry() {
+        let mut r = Reassembler::default();
+        let fragment = vec![0; 32768];
+        let count = (MAX_FRAGMENT_BYTES / fragment.len()) as u16;
+        for id in 0..count {
+            assert!(r.add((1, 2, 17, id), 0, true, &fragment).is_none());
+        }
+        let extra = (1, 3, 17, 0);
+        r.add(extra, 0, true, &[0; 8]);
+        assert_eq!(r.quality.dropped, 1);
+        assert!(!r.pending.contains_key(&extra));
+        r.pending.get_mut(&(1, 2, 17, 0)).unwrap().born -= TTL;
+        r.add(extra, 0, true, &[0; 8]);
+        assert_eq!(r.add(extra, 8, false, &[1; 8]).unwrap().len(), 16);
+        let snapshot = r.finish(0);
+        assert_eq!(snapshot.expired, 1);
+        assert_eq!(snapshot.unfinished_datagrams, u64::from(count - 1));
+        assert_eq!(snapshot.dropped, 1);
+    }
+
+    #[test]
+    fn final_quality_accounts_for_queued_frames_and_truncation() {
+        let mut stream = pcap_header();
+        let packet = ip_packet(1, 0, &udp_tzsp(b"frame"));
+        for _ in 0..3 {
+            write_frame(&mut stream, &Frame::new(1, 0, packet.clone())).unwrap();
+        }
+        let (tx, _rx) = sync_channel(2);
+        let state = Mutex::new(Reassembler::default());
+        pump(&stream[..], &tx, &state, u64::MAX);
+        let q = state.lock().unwrap().finish(1);
+        assert_eq!((q.accepted, q.dropped, q.invalid), (2, 2, 0));
+        let mut r = Reassembler::default();
+        assert!(outer_payload(&[0; 10], &mut r).is_none());
+        assert!(outer_payload(&ip_packet(1, 0, &[0; 4]), &mut r).is_none());
+        assert_eq!(r.quality.invalid, 2);
     }
 
     #[test]

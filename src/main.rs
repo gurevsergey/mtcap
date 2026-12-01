@@ -1373,12 +1373,16 @@ fn capture(
 
     let _ = receiver.child.kill();
     let _ = receiver.child.wait();
-    let _ = receiver.worker.join();
-    stats.quality = receiver.fragments.lock().unwrap().quality.clone();
-    stats.quality.dropped += stats.quality.accepted.saturating_sub(stats.packets);
+    if receiver.worker.join().is_err() && result.is_ok() {
+        result = Err("capture reader terminated unexpectedly".into());
+    }
+    stats.quality = receiver.fragments.lock().unwrap().finish(stats.packets);
     stats.incomplete = result.is_err()
-        || stats.quality.dropped + stats.quality.invalid + stats.quality.expired > 0
-        || !receiver.fragments.lock().unwrap().is_empty();
+        || stats.quality.dropped > 0
+        || stats.quality.invalid > 0
+        || stats.quality.expired > 0
+        || stats.quality.unfinished_datagrams > 0
+        || (save.is_none() && preview_drops > 0);
     drop(pipe); // end of capture for the viewer
     if preview_drops > 0 {
         eprintln!("preview skipped {preview_drops} frames");
@@ -1428,6 +1432,7 @@ fn finish(stats: &Stats, save: Option<&PathBuf>, note: serde_json::Value) {
             continue;
         }
         let mut note = note.clone();
+        note["quality_scope"] = "session".into();
         note["quality"] = serde_json::json!(stats.quality);
         note["incomplete"] = stats.incomplete.into();
         note["packets"] = (*packets).into();
