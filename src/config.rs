@@ -85,7 +85,10 @@ fn builtin() -> Vec<Preset> {
         name: name.into(),
         about: about.into(),
         display: display.into(),
-        router: router.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        router: router
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
     };
     let unreachable = "icmp.type == 3 || icmp.type == 11";
     vec![
@@ -116,7 +119,9 @@ fn builtin() -> Vec<Preset> {
 }
 
 pub fn dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join(".config").join("mtcap")
 }
 
@@ -129,11 +134,14 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let path = path();
         if !path.exists() {
-            fs::create_dir_all(dir()).and_then(|_| fs::write(&path, TEMPLATE))
+            fs::create_dir_all(dir())
+                .and_then(|_| fs::write(&path, TEMPLATE))
                 .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
         }
-        let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let mut config: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut config: Config =
+            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut presets = builtin();
         for own in std::mem::take(&mut config.presets) {
             match presets.iter_mut().find(|p| p.name == own.name) {
@@ -158,10 +166,18 @@ impl Config {
 pub fn add_device(name: &str, host: &str, user: &str, port: u16) -> Result<(), String> {
     let config = Config::load()?;
     if config.device(name).is_some() {
-        return Err(format!("device {name} already exists in {}", path().display()));
+        return Err(format!(
+            "device {name} already exists in {}",
+            path().display()
+        ));
     }
     let quoted = |s: &str| toml::Value::String(s.to_string()).to_string();
-    let mut block = format!("\n[[device]]\nname = {}\nhost = {}\nuser = {}\n", quoted(name), quoted(host), quoted(user));
+    let mut block = format!(
+        "\n[[device]]\nname = {}\nhost = {}\nuser = {}\n",
+        quoted(name),
+        quoted(host),
+        quoted(user)
+    );
     if port != default_port() {
         block.push_str(&format!("port = {port}\n"));
     }
@@ -201,7 +217,10 @@ mod tests {
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(config.devices[0].port, 8729);
         assert_eq!(config.devices[1].port, 18728);
-        assert_eq!(config.presets[0].router["filter-ip-address"], "192.0.2.50/32");
+        assert_eq!(
+            config.presets[0].router["filter-ip-address"],
+            "192.0.2.50/32"
+        );
     }
 
     #[test]

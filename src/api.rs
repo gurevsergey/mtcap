@@ -42,7 +42,9 @@ pub fn read_len(r: &mut impl Read) -> std::io::Result<usize> {
     };
     let mut rest = [0u8; 4];
     r.read_exact(&mut rest[..extra])?;
-    Ok(rest[..extra].iter().fold(head, |acc, x| (acc << 8) | u32::from(*x)) as usize)
+    Ok(rest[..extra]
+        .iter()
+        .fold(head, |acc, x| (acc << 8) | u32::from(*x)) as usize)
 }
 
 impl Api {
@@ -70,16 +72,25 @@ impl Api {
             Box::new(stream)
         } else {
             let tls_error = |e| format!("configure API-SSL: {e}");
-            let mut connector = SslConnector::builder(SslMethod::tls_client()).map_err(tls_error)?;
-            connector.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(tls_error)?;
+            let mut connector =
+                SslConnector::builder(SslMethod::tls_client()).map_err(tls_error)?;
+            connector
+                .set_min_proto_version(Some(SslVersion::TLS1_2))
+                .map_err(tls_error)?;
             if let Some(path) = &device.ca_file {
                 connector.set_ca_file(path).map_err(tls_error)?;
             }
-            let tls = connector.build().connect(host, stream)
+            let tls = connector
+                .build()
+                .connect(host, stream)
                 .map_err(|e| format!("API-SSL handshake with {host} failed: {e}"))?;
             Box::new(tls)
         };
-        Ok(Api { stream, local, peer })
+        Ok(Api {
+            stream,
+            local,
+            peer,
+        })
     }
 
     /// Our address as the router sees it: the natural target for the stream.
@@ -92,7 +103,11 @@ impl Api {
     }
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<(), String> {
-        let rows = self.run(&["/login", &format!("=name={user}"), &format!("=password={password}")])?;
+        let rows = self.run(&[
+            "/login",
+            &format!("=name={user}"),
+            &format!("=password={password}"),
+        ])?;
         if rows.iter().any(|r| r.contains_key("ret")) {
             return Err("RouterOS older than 6.43 is not supported".into());
         }
@@ -124,12 +139,17 @@ impl Api {
 
     /// Run a command; rows of `!re` replies (and attributes of `!done`, if any).
     pub fn run(&mut self, words: &[&str]) -> Result<Vec<Row>, String> {
-        self.send(words).map_err(|e| format!("API write failed: {e}"))?;
+        self.send(words)
+            .map_err(|e| format!("API write failed: {e}"))?;
         let mut rows = Vec::new();
         let mut trap: Option<String> = None;
         loop {
-            let sentence = self.read_sentence().map_err(|e| format!("API read failed: {e}"))?;
-            let Some((kind, attrs)) = sentence.split_first() else { continue };
+            let sentence = self
+                .read_sentence()
+                .map_err(|e| format!("API read failed: {e}"))?;
+            let Some((kind, attrs)) = sentence.split_first() else {
+                continue;
+            };
             let row: Row = attrs
                 .iter()
                 .filter_map(|w| w.strip_prefix('=')?.split_once('='))
@@ -137,8 +157,19 @@ impl Api {
                 .collect();
             match kind.as_str() {
                 "!re" => rows.push(row),
-                "!trap" => trap = Some(row.get("message").cloned().unwrap_or_else(|| "command failed".into())),
-                "!fatal" => return Err(attrs.first().cloned().unwrap_or_else(|| "connection closed by router".into())),
+                "!trap" => {
+                    trap = Some(
+                        row.get("message")
+                            .cloned()
+                            .unwrap_or_else(|| "command failed".into()),
+                    )
+                }
+                "!fatal" => {
+                    return Err(attrs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "connection closed by router".into()))
+                }
                 "!done" => {
                     if let Some(message) = trap {
                         return Err(message);
@@ -161,7 +192,18 @@ mod tests {
 
     #[test]
     fn length_codec() {
-        for n in [0usize, 1, 0x7F, 0x80, 0x3FFF, 0x4000, 0x1F_FFFF, 0x20_0000, 0x0FFF_FFFF, 0x1000_0000] {
+        for n in [
+            0usize,
+            1,
+            0x7F,
+            0x80,
+            0x3FFF,
+            0x4000,
+            0x1F_FFFF,
+            0x20_0000,
+            0x0FFF_FFFF,
+            0x1000_0000,
+        ] {
             let bytes = encode_len(n);
             assert_eq!(read_len(&mut &bytes[..]).unwrap(), n, "{n:#x}");
         }
@@ -185,20 +227,42 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut api = Api { stream: Box::new(stream), local: None, peer: None };
+            let mut api = Api {
+                stream: Box::new(stream),
+                local: None,
+                peer: None,
+            };
             let login = api.read_sentence().unwrap();
             assert_eq!(login, ["/login", "=name=admin", "=password=secret"]);
             api.stream.write_all(&sentence(&["!done"])).unwrap();
             assert_eq!(api.read_sentence().unwrap(), ["/tool/sniffer/print"]);
-            api.stream.write_all(&sentence(&["!re", "=running=false", "=filter-port=", "=streaming-server=0.0.0.0:37008"])).unwrap();
+            api.stream
+                .write_all(&sentence(&[
+                    "!re",
+                    "=running=false",
+                    "=filter-port=",
+                    "=streaming-server=0.0.0.0:37008",
+                ]))
+                .unwrap();
             api.stream.write_all(&sentence(&["!done"])).unwrap();
-            assert_eq!(api.read_sentence().unwrap(), ["/tool/sniffer/set", "=filter-port=nonsense"]);
-            api.stream.write_all(&sentence(&["!trap", "=category=1", "=message=bad port"])).unwrap();
+            assert_eq!(
+                api.read_sentence().unwrap(),
+                ["/tool/sniffer/set", "=filter-port=nonsense"]
+            );
+            api.stream
+                .write_all(&sentence(&["!trap", "=category=1", "=message=bad port"]))
+                .unwrap();
             api.stream.write_all(&sentence(&["!done"])).unwrap();
         });
         let device = Device {
-            name: "test".into(), host: "127.0.0.1".into(), user: "test".into(), port,
-            allow_plain_api: true, ca_file: None, stream_to: None, source: None,
+            name: "test".into(),
+            host: "127.0.0.1".into(),
+            user: "test".into(),
+            port,
+            allow_plain_api: true,
+            ca_file: None,
+            stream_to: None,
+            source: None,
         };
         let mut api = Api::connect(&device).unwrap();
         api.login("admin", "secret").unwrap();
@@ -206,7 +270,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["streaming-server"], "0.0.0.0:37008");
         assert_eq!(rows[0]["filter-port"], "");
-        assert_eq!(api.run(&["/tool/sniffer/set", "=filter-port=nonsense"]).unwrap_err(), "bad port");
+        assert_eq!(
+            api.run(&["/tool/sniffer/set", "=filter-port=nonsense"])
+                .unwrap_err(),
+            "bad port"
+        );
         server.join().unwrap();
     }
 }
