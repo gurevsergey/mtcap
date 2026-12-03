@@ -72,19 +72,31 @@ pub fn flows(opts: Opts) -> Result<(), String> {
         let val = |key| row.get(key).map_or("", String::as_str);
         let (src, sp) = endpoint(val("src-address"));
         let (dst, dp) = endpoint(val("dst-address"));
-        if filter
-            .as_ref()
-            .is_some_and(|f| !address_fits(src, f) && !address_fits(dst, f))
-            || opts
-                .src
-                .is_some_and(|ip| src.parse::<IpAddr>().ok() != Some(ip))
+        let (reply_src, rsp) = endpoint(val("reply-src-address"));
+        let (reply_dst, rdp) = endpoint(val("reply-dst-address"));
+        if filter.as_ref().is_some_and(|f| {
+            ![src, dst, reply_src, reply_dst]
+                .iter()
+                .any(|addr| address_fits(addr, f))
+        }) || opts
+            .src
+            .is_some_and(|ip| src.parse::<IpAddr>().ok() != Some(ip))
             || opts
                 .dst
                 .is_some_and(|ip| dst.parse::<IpAddr>().ok() != Some(ip))
             || (!ports.is_empty()
-                && ![sp, dp, val("src-port"), val("dst-port")]
-                    .iter()
-                    .any(|p| ports.contains(p)))
+                && ![
+                    sp,
+                    dp,
+                    rsp,
+                    rdp,
+                    val("src-port"),
+                    val("dst-port"),
+                    val("reply-src-port"),
+                    val("reply-dst-port"),
+                ]
+                .iter()
+                .any(|p| ports.contains(p)))
         {
             continue;
         }
@@ -105,9 +117,13 @@ pub fn flows(opts: Opts) -> Result<(), String> {
             })
             .filter_map(|r| r.get("new-routing-mark"))
             .collect();
-        candidates
-            .entry(dst.to_owned())
-            .or_insert_with(|| json!(act::best_routes(routes, dst)));
+        for address in [dst, reply_src] {
+            if address.parse::<IpAddr>().is_ok() {
+                candidates
+                    .entry(address.to_owned())
+                    .or_insert_with(|| json!(act::best_routes(routes, address)));
+            }
+        }
         let bytes = val("orig-bytes")
             .parse::<u64>()
             .unwrap_or(0)
@@ -115,28 +131,37 @@ pub fn flows(opts: Opts) -> Result<(), String> {
         flows.push(json!({"bytes":bytes,"observed":row,"source_name":names.get(src),"destination_name":names.get(dst),"inferred_table_candidates":tables}));
     }
     flows.sort_by_key(|r| std::cmp::Reverse(r["bytes"].as_u64().unwrap_or_default()));
-    let routing_rules = table(
-        &mut api,
+    let policy_fields = ".id,src-address,dst-address,interface,routing-mark,action,table,disabled";
+    let (routing_rules, legacy_rules) = match api.run(&[
         "/routing/rule/print",
-        ".id,src-address,dst-address,interface,routing-mark,action,table,disabled",
-        &mut unknown,
-    );
-    let legacy_rules = if routing_rules.is_empty() {
-        table(
-            &mut api,
-            "/ip/route/rule/print",
-            ".id,src-address,dst-address,interface,routing-mark,action,table,disabled",
-            &mut unknown,
-        )
-    } else {
-        Vec::new()
+        &format!("=.proplist={policy_fields}"),
+    ]) {
+        Ok(rows) => (rows, Vec::new()),
+        Err(e) => {
+            unknown.push(format!("/routing/rule/print: {e}"));
+            (
+                Vec::new(),
+                table(
+                    &mut api,
+                    "/ip/route/rule/print",
+                    policy_fields,
+                    &mut unknown,
+                ),
+            )
+        }
     };
-    let vrfs = table(
-        &mut api,
-        "/ip/vrf/print",
-        "name,interfaces,disabled",
-        &mut unknown,
-    );
+    let vrfs = match api.run(&["/ip/vrf/print", "=.proplist=name,interfaces,disabled"]) {
+        Ok(rows) => rows,
+        Err(e) => {
+            unknown.push(format!("/ip/vrf/print: {e}"));
+            table(
+                &mut api,
+                "/ip/route/vrf/print",
+                "routing-mark,interfaces,disabled",
+                &mut unknown,
+            )
+        }
+    };
     let places = crate::geo::lookup(&candidates.keys().cloned().collect::<Vec<_>>());
     if !opts.json && opts.positional.first().is_some_and(|s| s == "conns") {
         println!("PROTO  ORIGINAL SOURCE → DESTINATION   REPLY SOURCE → DESTINATION   MARK   TABLE CANDIDATES   BYTES");
@@ -207,24 +232,36 @@ pub fn doctor(opts: Opts) -> Result<(), String> {
         if opts.probe {
             return Err("--probe requires a device".into());
         }
-        let mut filter = Vec::new();
-        for (ip, direction) in [(opts.src, "src"), (opts.dst, "dst")] {
-            if let Some(ip) = ip {
-                let fam = if ip.is_ipv4() { "ip" } else { "ipv6" };
-                let mut terms = vec![format!("{fam}.{direction} == {ip}")];
-                if ip.is_ipv4() {
-                    terms.push(format!("arp.{direction}.proto_ipv4 == {ip}"));
-                    terms.push(format!("dhcp.ip.your == {ip} || dhcp.ip.client == {ip} || dhcp.option.requested_ip_address == {ip}"));
-                } else {
-                    terms.push(format!("icmpv6.nd.ns.target_address == {ip} || icmpv6.nd.na.target_address == {ip}"));
-                }
-                filter.push(format!("({})", terms.join(" || ")));
+        // Include the return direction so a request and its reply stay together.
+        let endpoint_filter = |ip: IpAddr, direction: &str| {
+            let fam = if ip.is_ipv4() { "ip" } else { "ipv6" };
+            let mut terms = vec![format!("{fam}.{direction} == {ip}")];
+            if ip.is_ipv4() {
+                terms.push(format!("arp.{direction}.proto_ipv4 == {ip}"));
+                terms.push(format!("dhcp.ip.your == {ip} || dhcp.ip.client == {ip} || dhcp.option.requested_ip_address == {ip}"));
+            } else {
+                terms.push(format!(
+                    "icmpv6.nd.ns.target_address == {ip} || icmpv6.nd.na.target_address == {ip}"
+                ));
             }
-        }
+            format!("({})", terms.join(" || "))
+        };
+        let directions = [("src", "dst"), ("dst", "src")];
+        let filter = directions
+            .iter()
+            .filter_map(|(s, d)| {
+                let terms: Vec<_> = [(opts.src, *s), (opts.dst, *d)]
+                    .into_iter()
+                    .filter_map(|(ip, field)| ip.map(|addr| endpoint_filter(addr, field)))
+                    .collect();
+                (!terms.is_empty()).then(|| format!("({})", terms.join(" && ")))
+            })
+            .collect::<Vec<_>>()
+            .join(" || ");
         let mut evidence = BTreeMap::<String, (u64, Vec<u64>)>::new();
         report::rows(
             Path::new(file),
-            &filter.join(" && "),
+            &filter,
             &[
                 "frame.number",
                 "dns.flags.response",
@@ -258,10 +295,25 @@ pub fn doctor(opts: Opts) -> Result<(), String> {
                         item.1.push(r[0].parse().unwrap_or(0));
                     }
                 };
+                if r[4] == "2" || (r[5] == "3" && r[6] == "4") {
+                    add(format!(
+                        "packet too big / fragmentation needed, MTU {}{}",
+                        r[12], r[13]
+                    ));
+                }
+                if matches!(r[5], "3" | "4" | "5" | "11" | "12")
+                    || matches!(r[4], "1" | "2" | "3" | "4")
+                {
+                    return; // tshark also exposes fields from the quoted packet.
+                }
                 if !r[1].is_empty() {
                     add(format!(
                         "DNS {} id {}",
-                        if r[1] == "1" { "answer" } else { "query" },
+                        if report::present(r[1]) {
+                            "answer"
+                        } else {
+                            "query"
+                        },
                         r[16]
                     ));
                 }
@@ -285,24 +337,18 @@ pub fn doctor(opts: Opts) -> Result<(), String> {
                 if matches!(r[4], "135" | "136") {
                     add(format!("ND type {}", r[4]));
                 }
-                if r[4] == "2" || (r[5] == "3" && r[6] == "4") {
-                    add(format!(
-                        "packet too big / fragmentation needed, MTU {}{}",
-                        r[12], r[13]
-                    ));
-                }
-                if r[7] == "1" {
+                if report::present(r[7]) {
                     add("IPv4 DF set".into());
                 }
                 if !r[17].is_empty() {
                     add("GRE encapsulation".into());
                 }
-                if r[8] == "1" || r[11] == "1" || !r[10].is_empty() {
-                    let stage = if r[11] == "1" {
+                if report::present(r[8]) || report::present(r[11]) || !r[10].is_empty() {
+                    let stage = if report::present(r[11]) {
                         "RST"
-                    } else if r[8] == "1" && r[9] == "1" {
+                    } else if report::present(r[8]) && report::present(r[9]) {
                         "SYN-ACK"
-                    } else if r[8] == "1" {
+                    } else if report::present(r[8]) {
                         "SYN"
                     } else {
                         "ACK"
@@ -329,6 +375,8 @@ pub fn router(opts: Opts, l2: bool) -> Result<(), String> {
     let mut unknown =
         vec!["FastTrack and hardware offload can hide packets from this capture point.".into()];
     let mut observed = BTreeMap::new();
+    let vlan_menu = "/interface/bridge/vlan/print";
+    let mut vlan_table_read = false;
     let menus: &[(&str, &str)] = if l2 {
         &[
         ("/interface/bridge/print","name,vlan-filtering,protocol-mode"),
@@ -352,10 +400,12 @@ pub fn router(opts: Opts, l2: bool) -> Result<(), String> {
         ]
     };
     for &(path, fields) in menus {
-        observed.insert(
-            path.to_string(),
-            table(&mut api, path, fields, &mut unknown),
-        );
+        let previous_errors = unknown.len();
+        let rows = table(&mut api, path, fields, &mut unknown);
+        if path == vlan_menu {
+            vlan_table_read = previous_errors == unknown.len();
+        }
+        observed.insert(path.to_string(), rows);
     }
     if !l2 && (opts.src.is_some() || opts.dst.is_some()) {
         for menu in ["/ip/arp/print", "/ipv6/neighbor/print"] {
@@ -418,12 +468,13 @@ pub fn router(opts: Opts, l2: bool) -> Result<(), String> {
                 let admits = row
                     .get("frame-types")
                     .is_none_or(|v| v != "admit-only-vlan-tagged");
-                let vlans = &observed["/interface/bridge/vlan/print"];
+                let vlans = &observed[vlan_menu];
                 if filtering
                     && admits
-                    && !vlans.is_empty()
+                    && vlan_table_read
                     && !vlans.iter().any(|v| {
-                        v.get("bridge") == Some(bridge)
+                        v.get("disabled").is_none_or(|value| value != "true")
+                            && v.get("bridge") == Some(bridge)
                             && v.get("vlan-ids").is_some_and(|ids| {
                                 ids.split([',', ';']).any(|s| {
                                     s == pvid
@@ -439,10 +490,11 @@ pub fn router(opts: Opts, l2: bool) -> Result<(), String> {
                                         })
                                 })
                             })
-                            && ["current-untagged", "untagged"].iter().any(|k| {
-                                v.get(*k)
-                                    .is_some_and(|p| p.split([',', ';']).any(|n| n == port))
-                            })
+                            && v.get("current-untagged")
+                                .or_else(|| v.get("untagged"))
+                                .is_some_and(|members| {
+                                    members.split([',', ';']).any(|name| name.trim() == port)
+                                })
                     })
                 {
                     findings.push(format!(

@@ -111,7 +111,18 @@ def run():
         for stage in ["Discover","Offer","Request","ACK"]:
             assert any("DHCP "+stage in k for k in doctor),doctor
         assert any("packet too big" in k for k in doctor) and any("GRE" in k for k in doctor)
-        cli("doctor",file,"--src","192.0.2.1","--dst","192.0.2.2","--json")
+        handshake = json.loads(cli("doctor",file,"--src","192.0.2.1","--dst","192.0.2.2","--json"))["observed_counts_and_frame_numbers"]
+        assert handshake["TCP stream 0 SYN"][1] == [1] and handshake["TCP stream 0 SYN-ACK"][1] == [2]
+        assert any("DNS answer" in k for k in json.loads(cli("doctor",paired,"--json"))["observed_counts_and_frame_numbers"])
+        assert "IPv4 DF set" in handshake
+        assert 3 in handshake["TCP stream 0 ACK"][1]
+        quoted_evidence = json.loads(cli("doctor",quoted,"--json"))["observed_counts_and_frame_numbers"]
+        assert not any("DNS" in key for key in quoted_evidence)
+        sections = root / "separate-points.pcapng"
+        sections.write_bytes(section([0], packets[3]) + section([1], packets[3]))
+        assert json.loads(cli("correlate",sections,"--json"))["candidate_count"] == 0
+        sections.write_bytes(section([0, 1], packets[3]))
+        assert json.loads(cli("correlate",sections,"--json"))["candidate_count"] == 1
         redacted=cli("captures","export",file,"markdown")
         assert "192.0." not in redacted and "probe.test" not in redacted
         broken=root/"broken.pcap"

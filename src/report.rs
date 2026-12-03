@@ -75,7 +75,7 @@ pub fn rows(
     }
 }
 
-fn present(v: &str) -> bool {
+pub(super) fn present(v: &str) -> bool {
     !matches!(v, "" | "0" | "False" | "false")
 }
 
@@ -211,7 +211,7 @@ pub fn summary(file: &Path) -> Result<Value, String> {
         // TCP flags and DNS fields are not a second transport observation.
         if let Some(protocol) = r[3].split(':').find(|p| matches!(*p, "icmp" | "icmpv6")) {
             let error = match protocol {
-                "icmp" if matches!(r[22], "3" | "5" | "11" | "12") => {
+                "icmp" if matches!(r[22], "3" | "4" | "5" | "11" | "12") => {
                     Some(format!("ICMP {}:{}", r[22], r[23]))
                 }
                 "icmpv6" if matches!(r[24], "1" | "2" | "3" | "4") => {

@@ -298,6 +298,9 @@ fn choose(prompt: &str, labels: &[String]) -> Result<usize, String> {
             "{prompt}: not a terminal, give it on the command line"
         ));
     }
+    if labels.is_empty() {
+        return Err(format!("{prompt}: no choices available"));
+    }
     if on_path("fzf") {
         let mut child = Command::new("fzf")
             .args([
@@ -321,17 +324,39 @@ fn choose(prompt: &str, labels: &[String]) -> Result<usize, String> {
             .position(|l| l == picked)
             .ok_or_else(|| "nothing chosen".to_string());
     }
-    for (i, label) in labels.iter().enumerate() {
-        eprintln!("{:3}  {label}", i + 1);
-    }
-    eprint!("{prompt} [1-{}]: ", labels.len());
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    let n: usize = line.trim().parse().map_err(|_| "nothing chosen")?;
-    if (1..=labels.len()).contains(&n) {
-        Ok(n - 1)
-    } else {
-        Err("nothing chosen".into())
+    let mut query = String::new();
+    loop {
+        let matches: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| label.to_lowercase().contains(&query))
+            .collect();
+        for (i, label) in &matches {
+            eprintln!("{:3}  {label}", i + 1);
+        }
+        eprint!("{prompt} [number or search, / clears]: ");
+        let mut line = String::new();
+        if std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err("nothing chosen".into());
+        }
+        let input = line.trim();
+        if let Ok(n) = input.parse::<usize>() {
+            if let Some((index, _)) = matches.iter().find(|(i, _)| i + 1 == n) {
+                return Ok(*index);
+            }
+        } else if input.is_empty() {
+            if let [(i, _)] = matches.as_slice() {
+                return Ok(*i);
+            }
+            return Err("nothing chosen".into());
+        } else {
+            query = input.trim_start_matches('/').to_lowercase();
+        }
     }
 }
 

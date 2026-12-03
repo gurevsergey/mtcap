@@ -104,7 +104,7 @@ from a lease or the config. Any name, or a unique part of it, works in `--ip`.
 
 ## Connections, marks and routing tables
 
-Use `mtcap flows home --ip laptop` or `mtcap conns home --port 443`. The output includes original and reply endpoints, NAT and FastTrack flags where available, mangle rules in router order, routing rules, VRFs and candidate gateways. Conflicting rules and equal-cost routes remain visible. Rule predicates, chain traversal and per-packet ECMP selection can affect the actual path. Unsupported RouterOS menus and unavailable observations appear under `unknown`. ROS6 uses routing marks and older policy menus. IPv6 availability depends on the router release and enabled packages.
+Use `mtcap flows home --ip laptop` or `mtcap conns home --port 443`. The output includes original and reply endpoints, NAT and FastTrack flags where available, mangle rules in router order, routing rules, VRFs and candidate gateways. Conflicting rules and equal-cost routes remain visible. The `--ip` and `--port` filters include both conntrack tuples. Directional `--src` and `--dst` refer to the original tuple. Candidate route lookups cover the original destination and the reply source, which can differ under destination NAT. Rule predicates, chain traversal and per-packet ECMP selection can affect the actual path. Unsupported RouterOS menus and unavailable observations appear under `unknown`. ROS6 uses routing marks and older policy menus. IPv6 availability depends on the router release and enabled packages.
 
 ## Network and L2 diagnostics
 
@@ -113,6 +113,7 @@ mtcap doctor --check-deps
 mtcap doctor home --dst 192.0.2.42
 mtcap doctor home --src 192.0.2.1 --dst 192.0.2.42 --probe
 mtcap doctor trace.pcap --json
+mtcap doctor trace.pcap --src 192.0.2.1 --dst 192.0.2.42 --json  # both directions
 mtcap l2 home
 ```
 
@@ -244,7 +245,7 @@ mtcap correlate ~/captures/multi-<session>/combined.pcapng --json
 
 Report aggregation reads tshark output one row at a time. It counts overlapping TCP retransmission flags once per frame, tracks IPv4/IPv6 conversations, ICMP errors and DNS replies observed in the capture. Short-window full-frame fingerprint matches are candidates for duplicate observation. Repeated transmissions alone do not localize loss. Conversation and DNS trackers have bounded cardinality. A saturated DNS tracker reports a lower bound. Counts for additional conversation keys are grouped together. The library export contains aggregate metrics suitable for sharing without addresses, DNS names, tags or payload.
 
-The terminal menu uses configured device and preset profiles. With fzf installed, type to filter and use the arrow keys and Enter to select. Capture runs in a separate process. Multi-router sessions require distinct TZSP source IPv4 addresses. PCAPNG interface names identify the configured routers. All points use arrival times from the same receiver clock. Transport jitter and clock error are unknown. Correlation compares TCP sequence and payload fingerprints across points and flags tuple changes that may include NAT.
+The terminal menu uses configured device and preset profiles. Its built-in picker accepts a numbered shortcut or text to filter the list. Press Enter on a single match or type `/` to show all choices. With fzf installed, type to filter and use the arrow keys and Enter to select. Capture runs in a separate process. Multi-router sessions require distinct TZSP source IPv4 addresses. PCAPNG interface names identify the configured routers. All points use arrival times from the same receiver clock. Transport jitter and clock error are unknown. Correlation compares interfaces within each PCAPNG section. Interface IDs from different sections have no shared identity. Correlation compares TCP sequence and payload fingerprints across points and flags tuple changes that may include NAT.
 
 Structured reports, flows, doctor, L2, capture listings and correlation support `--json` with `schema_version: 1`. Exit status 0 indicates command success, 1 indicates an operation failure and 2 indicates an option parsing error. Generate shell completions with `mtcap completions bash|zsh|fish`.
 

@@ -107,13 +107,21 @@ fn undo_script(name: &str, action: &str) -> String {
 fn recheck(api: &mut Api, path: &str, before: &Row) -> Result<(), String> {
     let id = before.get(".id").ok_or("missing stable .id")?;
     let rows = api.run(&[&format!("{path}/print"), &format!("?.id={id}")])?;
-    let row = rows.first().ok_or("selected item disappeared")?;
-    if before.iter().any(|(k, v)| {
+    let [row] = rows.as_slice() else {
+        return Err("cannot identify selected item on re-read".into());
+    };
+    let configuration = |key: &&String| {
         !matches!(
-            k.as_str(),
+            key.as_str(),
             "bytes" | "packets" | "last-seen" | "expires-after" | "active-time" | "last-logged-out"
-        ) && row.get(k) != Some(v)
-    }) {
+        )
+    };
+    if before
+        .keys()
+        .chain(row.keys())
+        .filter(configuration)
+        .any(|key| before.get(key) != row.get(key))
+    {
         return Err("selected item changed; inspect it again".into());
     }
     Ok(())
@@ -136,6 +144,7 @@ fn guarded(
 ) -> Result<(), String> {
     let name = format!("{UNDO}-{}", crate::token()?);
     let script = undo_script(&name, undo);
+    let started = std::time::Instant::now();
     let rows = api.run(&[
         "/system/scheduler/add",
         &format!("=name={name}"),
@@ -148,7 +157,6 @@ fn guarded(
         .iter()
         .find_map(|r| r.get("ret"))
         .ok_or("cannot identify armed rollback")?;
-    let started = std::time::Instant::now();
     api.run(apply)
         .map_err(|e| format!("change outcome uncertain ({e}); rollback {name} retained"))?;
     std::thread::sleep(Duration::from_secs(1));
@@ -156,10 +164,11 @@ fn guarded(
     fresh.run(&["/system/identity/print"])?;
     for ip in &opts.health {
         let reply = fresh.run(&["/ping", &format!("=address={ip}"), "=count=1"])?;
-        if !reply
-            .iter()
-            .any(|r| r.contains_key("time") || r.get("received").is_some_and(|v| v == "1"))
-        {
+        if !reply.iter().any(|r| {
+            r.get("received").is_some_and(|v| v == "1")
+                || (r.get("time").is_some_and(|time| !time.is_empty())
+                    && r.get("status").is_none_or(|s| s.is_empty()))
+        }) {
             return Err(format!(
                 "health check {ip} failed; rollback {name} retained"
             ));
@@ -375,21 +384,21 @@ fn cmd_rules(
                 ));
             }
             let id = get(row, ".id");
-            let verb = match sub {
-                "del" => "disable",
-                "on" => "enable",
-                _ => "disable",
-            };
+            let disabled = sub != "on";
             if !confirm(
                 opts,
-                &format!("{}: {verb}\n{}", device.name, rule_line(n, row, names)),
+                &format!(
+                    "{}: rule {id} disabled={} → {disabled}\n{}",
+                    device.name,
+                    yes(row, "disabled"),
+                    rule_line(n, row, names)
+                ),
             )? {
                 return Ok(());
             }
             let set = format!("{path}/set");
             let target = format!("=.id={id}");
             recheck(api, path, row)?;
-            let disabled = sub != "on";
             if disabled != yes(row, "disabled") {
                 let (new, old) = if disabled {
                     ("yes", "no")
@@ -434,7 +443,13 @@ fn prefix(route: &Row) -> u32 {
     get(route, "dst-address")
         .split_once('/')
         .and_then(|(_, len)| len.parse().ok())
-        .unwrap_or(32)
+        .unwrap_or_else(|| {
+            if get(route, "dst-address").contains(':') {
+                128
+            } else {
+                32
+            }
+        })
 }
 
 /// For every routing table, the active route that carries `address`: longest prefix first,
@@ -601,8 +616,10 @@ fn cmd_route(
             if !confirm(
                 opts,
                 &format!(
-                    "{}: set disabled={disabled} on route\n{}",
+                    "{}: route {} disabled={} → {disabled}\n{}",
                     device.name,
+                    get(route, ".id"),
+                    yes(route, "disabled"),
                     route_line(Some(n), route)
                 ),
             )? {
