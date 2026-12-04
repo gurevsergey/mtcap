@@ -156,7 +156,8 @@ pub fn tui() -> Result<(), String> {
         "Capture", "Flows", "Routing", "Doctor", "L2", "Reports", "Quit",
     ]
     .map(String::from);
-    eprintln!("FastTrack and hardware offload can limit visibility.");
+    eprintln!("FastTrack can hide packets from established connections.");
+    eprintln!("Hardware-offloaded traffic can bypass the capture point.");
     loop {
         let action = choose("action", &actions)?;
         if action == 6 {

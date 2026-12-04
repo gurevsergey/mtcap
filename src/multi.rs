@@ -249,13 +249,22 @@ pub fn capture(opts: Opts) -> Result<(), String> {
 }
 
 pub fn correlate(path: &Path, machine: bool) -> Result<(), String> {
-    let mut seen = VecDeque::<(f64, String, String, String, String)>::new();
+    struct Observation {
+        time: f64,
+        fingerprint: [u8; 32],
+        sequence: String,
+        section: String,
+        interface: String,
+        frame: String,
+        tuple: Option<String>,
+    }
+    let mut seen = VecDeque::<Observation>::new();
     let mut candidates = Vec::new();
     let mut total = 0u64;
     let mut points = BTreeMap::<String, u64>::new();
     report::rows(
         path,
-        "tcp.len > 0",
+        "tcp.len > 0 && !(icmp || icmpv6)",
         &[
             "frame.number",
             "frame.time_epoch",
@@ -268,30 +277,57 @@ pub fn correlate(path: &Path, machine: bool) -> Result<(), String> {
             "ip.dst",
             "ipv6.dst",
             "tcp.dstport",
+            "frame.section_number",
+            "frame.protocols",
         ],
         |r| {
-            if r[2].is_empty() || r[4].is_empty() {
+            if r[2].is_empty() || r[4].is_empty() || r[11].is_empty() {
                 return;
             }
             *points.entry(r[2].into()).or_default() += 1;
             let t = r[1].parse::<f64>().unwrap_or_default();
-            let fingerprint = format!("{}:{:x?}", r[3], openssl::sha::sha256(r[4].as_bytes()));
-            let tuple = format!("{}{}:{} → {}{}:{}", r[5], r[6], r[7], r[8], r[9], r[10]);
-            if let Some((_, _, _, frame, previous)) =
-                seen.iter().rev().find(|(time, key, point, _, _)| {
-                    (t - time).abs() <= 1.0 && key == &fingerprint && point != r[2]
-                })
-            {
+            let fingerprint = openssl::sha::sha256(r[4].as_bytes());
+            let network_layers: Vec<_> = r[12]
+                .split(':')
+                .take_while(|p| *p != "tcp")
+                .filter(|p| matches!(*p, "ip" | "ipv6"))
+                .collect();
+            let tuple = match network_layers.as_slice() {
+                ["ip"] => Some((r[5], r[8])),
+                ["ipv6"] => Some((r[6], r[9])),
+                _ => None,
+            }
+            .map(|(src, dst)| format!("[{src}]:{} → [{dst}]:{}", r[7], r[10]));
+            if let Some(previous) = seen.iter().rev().find(|p| {
+                (t - p.time).abs() <= 1.0
+                    && p.fingerprint == fingerprint
+                    && p.sequence == r[3]
+                    && p.section == r[11]
+                    && p.interface != r[2]
+            }) {
                 total += 1;
                 if candidates.len() < 100 {
-                    candidates
-                        .push(json!({"frames":[frame,r[0]],"tuple_changed":previous!=&tuple}));
+                    let changed = previous
+                        .tuple
+                        .as_ref()
+                        .zip(tuple.as_ref())
+                        .map(|(a, b)| a != b);
+                    candidates.push(json!({"frames":[previous.frame,r[0]], "section":r[11],
+                        "interfaces":[previous.interface,r[2]], "tuple_changed":changed}));
                 }
             }
             if seen.len() >= 1024 {
                 seen.pop_front();
             }
-            seen.push_back((t, fingerprint, r[2].into(), r[0].into(), tuple));
+            seen.push_back(Observation {
+                time: t,
+                fingerprint,
+                sequence: r[3].into(),
+                section: r[11].into(),
+                interface: r[2].into(),
+                frame: r[0].into(),
+                tuple,
+            });
         },
     )?;
     output(
