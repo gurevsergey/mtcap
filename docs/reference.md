@@ -258,6 +258,12 @@ Structured reports, flows, doctor, L2, capture listings and correlation support 
   `allow_plain_api = true` for that device and provide a separately protected channel.
   The client warns before login. A failed TLS handshake never falls back to plaintext.
 
+- **API command limits.** Each command has 15 seconds to send its request and receive the full reply.
+  A reply can contain up to 16 MiB of wire data, 262,144 words and 65,536 rows. Each sentence
+  allows 2 MiB and 4,096 words, with at most 1 MiB per word. Narrow large queries on the router.
+  A protocol error, timeout or incomplete reply closes the connection. After an interrupted
+  change, check the router state before retrying. Use `mtcap stop <device>` to recover a capture.
+
 ## Verification
 
 ```sh
@@ -271,6 +277,10 @@ python3 tests/pcap.py target/debug/mtcap --bench
 python3 -B tests/session.py target/debug/mtcap
 python3 tests/chr.py target/debug/mtcap /path/to/chr.img.zip
 ```
+
+The offline API decoder fuzz target accepts byte slices and never opens a socket.
+With cargo-fuzz and a nightly Rust toolchain installed, run
+`cargo +nightly fuzz run api_reply -- -max_len=65536 -max_total_time=60`.
 
 The CHR test boots a disposable snapshot in QEMU and exposes its API only on loopback. CI runs both CHR 6.49.17 and 7.18.2. It substitutes a local dumpcap stream to test watchdog expiry, SIGKILL recovery and guarded changes. The PCAP and two-router fixtures exercise frame decoding, reports, policy candidates and PCAPNG interface identity separately.
 
