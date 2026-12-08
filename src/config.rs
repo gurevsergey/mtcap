@@ -3,7 +3,9 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, Default)]
 pub struct Config {
@@ -129,19 +131,87 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 
+pub fn validate_device_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(
+            "invalid device name: use a single filename without separators or control characters"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+struct ConfigWriter {
+    target: PathBuf,
+    directory: fs::File,
+}
+
+impl ConfigWriter {
+    fn lock(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().expect("config path has a parent");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        // Follow an existing config symlink before choosing the rename target and lock.
+        let target = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => fs::canonicalize(path)?,
+            Ok(_) => path.to_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(e) => return Err(e),
+        };
+        // The directory inode remains stable as config.toml is replaced.
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("expected a config file"))?;
+        let directory = fs::File::open(parent)?;
+        crate::lock_exclusive(&directory, false)?;
+        Ok(Self { target, directory })
+    }
+
+    fn read(&self, for_update: bool) -> io::Result<Option<String>> {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(for_update)
+            .open(&self.target)
+        {
+            Ok(file) => io::read_to_string(file).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write(&self, text: &str) -> io::Result<()> {
+        let suffix = crate::token().map_err(io::Error::other)?;
+        let temp = self.target.with_file_name(format!(".mtcap-{suffix}.tmp"));
+        let mut file = crate::new_file(&temp)?;
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&temp, &self.target));
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        self.directory.sync_all()
+    }
+}
+
 impl Config {
     /// Loads the config, creating a commented template on first run. Built-in presets are merged in.
     pub fn load() -> Result<Config, String> {
         let path = path();
-        if !path.exists() {
-            fs::create_dir_all(dir())
-                .and_then(|_| fs::write(&path, TEMPLATE))
-                .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::initialize(&path),
+            result => result,
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let mut config: Config =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+        let mut config = Self::parse(&text, &path)?;
         let mut presets = builtin();
         for own in std::mem::take(&mut config.presets) {
             match presets.iter_mut().find(|p| p.name == own.name) {
@@ -150,6 +220,23 @@ impl Config {
             }
         }
         config.presets = presets;
+        Ok(config)
+    }
+
+    fn initialize(path: &Path) -> io::Result<String> {
+        let writer = ConfigWriter::lock(path)?;
+        if let Some(existing) = writer.read(false)? {
+            return Ok(existing);
+        }
+        writer.write(TEMPLATE)?;
+        Ok(TEMPLATE.to_owned())
+    }
+
+    fn parse(text: &str, path: &Path) -> Result<Self, String> {
+        let config: Self = toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
+        for device in &config.devices {
+            validate_device_name(&device.name).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         Ok(config)
     }
 
@@ -164,11 +251,18 @@ impl Config {
 
 /// Appends a device to the config file.
 pub fn add_device(name: &str, host: &str, user: &str, port: u16) -> Result<(), String> {
-    let config = Config::load()?;
-    if config.device(name).is_some() {
+    validate_device_name(name)?;
+    let path = path();
+    let failure = |e: io::Error| format!("cannot update {}: {e}", path.display());
+    let writer = ConfigWriter::lock(&path).map_err(failure)?;
+    let mut text = writer
+        .read(true)
+        .map_err(failure)?
+        .unwrap_or_else(|| TEMPLATE.to_owned());
+    if Config::parse(&text, &path)?.device(name).is_some() {
         return Err(format!(
             "device {name} already exists in {}",
-            path().display()
+            path.display()
         ));
     }
     let quoted = |s: &str| toml::Value::String(s.to_string()).to_string();
@@ -181,9 +275,8 @@ pub fn add_device(name: &str, host: &str, user: &str, port: u16) -> Result<(), S
     if port != default_port() {
         block.push_str(&format!("port = {port}\n"));
     }
-    let mut text = fs::read_to_string(path()).unwrap_or_default();
     text.push_str(&block);
-    fs::write(path(), text).map_err(|e| format!("cannot write {}: {e}", path().display()))
+    writer.write(&text).map_err(failure)
 }
 
 #[cfg(test)]

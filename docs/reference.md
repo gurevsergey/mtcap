@@ -181,6 +181,15 @@ stalled TCP connection. That is usually where the cause is.
 To investigate one device, prefer `all --ip <address>`: its whole traffic is small, and it keeps
 the DNS and ICMP that explain a failure. Narrow by protocol in the view, not on the router.
 
+`mtcap add` preserves existing comments and presets. It serializes concurrent additions and
+replaces the configuration atomically with an owner-only file (mode `0600`). A new mtcap
+configuration directory is created with mode `0700`. If `config.toml` is a symlink to an
+existing file, mtcap updates that file and preserves the link.
+
+Device names are used in local file paths. Use a single nonempty name without slashes,
+backslashes or control characters. The names `.` and `..` are reserved.
+Spaces, dots within names, and non-ASCII characters are supported.
+
 Your own presets go into `~/.config/mtcap/config.toml`:
 
 ```toml

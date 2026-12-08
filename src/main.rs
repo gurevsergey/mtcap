@@ -713,17 +713,30 @@ fn new_file(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
-fn device_lock(device: &str) -> Result<fs::File, String> {
-    if !matches!(
-        Path::new(device)
-            .components()
-            .collect::<Vec<_>>()
-            .as_slice(),
-        [std::path::Component::Normal(_)]
-    ) || device.contains('/')
-    {
-        return Err("invalid device name".into());
+fn lock_exclusive(file: &fs::File, nonblocking: bool) -> std::io::Result<()> {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
     }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let operation = if nonblocking {
+        LOCK_EX | LOCK_NB
+    } else {
+        LOCK_EX
+    };
+    loop {
+        if unsafe { flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn device_lock(device: &str) -> Result<fs::File, String> {
+    config::validate_device_name(device)?;
     let path = state_file(device);
     private_dir(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let f = fs::OpenOptions::new()
@@ -734,12 +747,13 @@ fn device_lock(device: &str) -> Result<fs::File, String> {
         .mode(0o600)
         .open(path.with_extension("lock"))
         .map_err(|e| e.to_string())?;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    if unsafe { flock(f.as_raw_fd(), 2 | 4) } != 0 {
-        return Err("device is locked by another local client".into());
-    }
+    lock_exclusive(&f, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            "device is locked by another local client".into()
+        } else {
+            format!("cannot lock device: {e}")
+        }
+    })?;
     Ok(f)
 }
 
@@ -1910,7 +1924,7 @@ fn run(opts: Opts) -> Result<(), String> {
             println!("added {name}; the password is asked at the first capture");
         }
         Some("forget") => {
-            secret::forget(arg(1).ok_or("usage: mtcap forget <device>")?);
+            secret::forget(arg(1).ok_or("usage: mtcap forget <device>")?)?;
             println!("forgotten");
         }
         Some("stop") => return cmd_stop(opts),

@@ -93,9 +93,11 @@ pub fn store(device: &str, password: &str) -> Option<&'static str> {
     Some("an encrypted file (systemd-creds)")
 }
 
-pub fn forget(device: &str) {
+pub fn forget(device: &str) -> Result<(), String> {
+    crate::config::validate_device_name(device)?;
     let _ = keyring(&["clear", "service", "mtcap", "device", device], None);
     let _ = std::fs::remove_file(cred_file(device));
+    Ok(())
 }
 
 fn tty_echo(on: bool) {
