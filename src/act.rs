@@ -5,8 +5,9 @@
 //! rollback on the router: unless mtcap logs in again right after it, the router undoes it.
 
 use crate::api::{Api, Row};
+use crate::cli::{interactive, pick_device, Opts};
 use crate::config::{Config, Device};
-use crate::{address_fits, connect, interactive, open, pick_device, resolve_host, secret, Opts};
+use crate::{address_fits, connect, open, resolve_host, secret};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;

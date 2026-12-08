@@ -1,8 +1,9 @@
+use crate::cli::{on_path, pick_device, Opts};
 use crate::{
     act, address_fits,
     api::{Api, Row},
     config::Config,
-    endpoint, host_names, on_path, open, pick_device, report, resolve_host, Opts,
+    endpoint, host_names, open, report, resolve_host,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
