@@ -48,11 +48,23 @@ mtcap report docs/examples/lab.pcap
 | What did the receiver see during this capture? | `mtcap report trace.pcap` | TCP observations, DNS replies, ICMP errors and receiver counters where available |
 | Can I share a summary? | `mtcap captures export trace.pcap markdown` | Aggregate counts without addresses, DNS names or packet payload |
 
-### Interactive menu
+### Interactive workspace
 
-Run `mtcap tui` to select a device, capture preset, diagnostic or saved report. The built-in picker accepts a number or a search term. With `fzf` installed, type to filter and press Enter to select.
+Use a terminal with TShark installed. Start with the bundled capture, then try a saved file or a configured profile.
 
-![The mtcap terminal menu with Capture, Flows, Routing, Doctor, L2, Reports and Quit](docs/screenshots/menu.png)
+```sh
+mtcap tui --demo
+mtcap tui --pcap docs/examples/lab.pcap
+mtcap tui
+mtcap tui home
+mtcap tui --legacy
+```
+
+Press Ctrl+P to find a router, select an interface with panel 2 and press `c` to configure capture. Space freezes the preview while recording continues. Press `f` for a local display filter, `v` for the byte view, Ctrl+O to switch back and `s` to stop recording. Use `:sessions` to check background jobs. Concurrent captures require distinct TZSP source IPv4 addresses. The original numbered menu is available through `--legacy`.
+
+![DEMO running in a PTY with a selected DNS packet and its bytes](docs/screenshots/tui-packets.png)
+
+[Operator walkthrough](docs/tui.ru.md) · [Keyboard reference](docs/tui-keybindings.ru.md) · [Example settings](docs/tui.example.toml) · [Architecture and tests](docs/tui-architecture.md) · [Design research](docs/ui-research.ru.md)
 
 ### Read the evidence
 

@@ -18,7 +18,7 @@ pub struct Config {
     pub hosts: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, serde::Serialize, Clone, PartialEq)]
 pub struct Device {
     pub name: String,
     pub host: String,
@@ -35,7 +35,7 @@ pub struct Device {
     pub source: Option<String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, serde::Serialize, Clone, PartialEq)]
 pub struct Preset {
     pub name: String,
     #[serde(default)]
@@ -82,7 +82,7 @@ const TEMPLATE: &str = r#"# mtcap: devices and filter presets.
 /// The built-in presets capture a little more than their name says: the DNS lookup before a web
 /// request, the ICMP error behind a stalled TCP connection. That is where the cause usually is.
 /// RouterOS can only widen a filter within one property, which decides what can ride along.
-fn builtin() -> Vec<Preset> {
+pub(crate) fn builtin() -> Vec<Preset> {
     let preset = |name: &str, about: &str, display: &str, router: &[(&str, &str)]| Preset {
         name: name.into(),
         about: about.into(),
@@ -277,6 +277,56 @@ pub fn add_device(name: &str, host: &str, user: &str, port: u16) -> Result<(), S
     }
     text.push_str(&block);
     writer.write(&text).map_err(failure)
+}
+
+/// Edit just the chosen table under the same lock used by add_device.
+pub fn edit_device(old: &Device, replacement: Option<&Device>) -> Result<(), String> {
+    let _lease = crate::session::device_lock(&old.name)?;
+    if crate::session::state_file(&old.name)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("pending capture recovery".into());
+    }
+    let path = path();
+    let w = ConfigWriter::lock(&path).map_err(|e| e.to_string())?;
+    let text = w
+        .read(true)
+        .map_err(|e| e.to_string())?
+        .ok_or("config missing")?;
+    let cfg = Config::parse(&text, &path)?;
+    let idx = cfg
+        .devices
+        .iter()
+        .position(|d| d == old)
+        .ok_or("profile changed; reload first")?;
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+    let tables = doc
+        .get_mut("device")
+        .and_then(|v| v.as_array_of_tables_mut())
+        .ok_or("edit requires [[device]] tables")?;
+    if let Some(d) = replacement {
+        let t = tables.get_mut(idx).ok_or("missing profile")?;
+        for (k, v) in [
+            ("host", toml_edit::value(&d.host)),
+            ("user", toml_edit::value(&d.user)),
+            ("port", toml_edit::value(d.port as i64)),
+        ] {
+            let mut v = v;
+            if let (Some(prev), Some(new)) = (t.get(k).and_then(|x| x.as_value()), v.as_value_mut())
+            {
+                *new.decor_mut() = prev.decor().clone()
+            }
+            t[k] = v;
+        }
+    } else {
+        tables.remove(idx)
+    }
+    let data = doc.to_string();
+    Config::parse(&data, &path)?;
+    w.write(&data).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

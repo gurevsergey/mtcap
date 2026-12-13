@@ -636,6 +636,7 @@ mod tests {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dns(
         time: &str,
         from: &str,

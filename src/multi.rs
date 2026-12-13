@@ -1,6 +1,5 @@
-use crate::{
-    config::Config, diagnostics::output, library::group_dir, new_file, report, Opts, STOP,
-};
+use crate::cli::Opts;
+use crate::{config::Config, diagnostics::output, library::group_dir, new_file, report, STOP};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;

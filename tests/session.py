@@ -3,6 +3,7 @@ import json
 import os
 import pty
 from pathlib import Path
+import shutil
 import socketserver
 import struct
 import subprocess
@@ -29,7 +30,7 @@ class Router(socketserver.ThreadingTCPServer):
     def __init__(self):
         super().__init__(("127.0.0.1",0), Handler)
         self.settings = {"running":"false","streaming-enabled":"no","streaming-server":"0.0.0.0:37008",
-                         "filter-port":"","only-headers":"no","filter-stream":"no"}
+                         "filter-interface":"","filter-port":"","only-headers":"no","filter-stream":"no"}
         self.guard = None
         self.fail_arm = self.disconnect = False
         self.cpu = 10
@@ -61,6 +62,7 @@ class Router(socketserver.ThreadingTCPServer):
             self.mutations.append(path)
             if path.endswith("/set"): self.settings.update(attrs)
             elif path.endswith("/start"):
+                self.started_on = self.settings["filter-interface"]
                 self.settings["running"]="true"
                 if self.disconnect:
                     self.disconnect=False
@@ -108,8 +110,34 @@ def run():
             assert p.returncode==expected,(args,p.stderr,p.stdout[-1000:])
             if "--override-cpu" in args: assert "CPU stays above" in p.stderr,p.stderr
             return p.stderr if stderr else p.stdout
+        # Keep fzf out of PATH so the numbered picker reads from the PTY.
+        (root / "python3").symlink_to(sys.executable)
+        (root / "ip").symlink_to(shutil.which("ip"))
+
+        def interactive(args, keys):
+            master, slave = pty.openpty()
+            try:
+                with subprocess.Popen([BINARY, *args], stdin=slave, stderr=slave, stdout=subprocess.PIPE,
+                                      text=True, env={**env, "PATH": tmp}) as menu:
+                    os.write(master, keys)
+                    output, _ = menu.communicate(timeout=15)
+                    os.set_blocking(master, False)
+                    assert menu.returncode == 0, (args, os.read(master, 8192))
+                    return output
+            finally:
+                os.close(slave)
+                os.close(master)
+
         capture=["a","dns","--no-view","-t","1"]
         initial=a.settings.copy()
+        # Missing and empty names must not shift a selection to another port or all ports.
+        a.table["/interface/print"] = [{"type": "ether"}, {"name": "ether1"},
+                                      {"name": ""}, {"name": "ether2"}]
+        for keys, expected in [(b"ether1\n\n", "ether1"), (b"ether2\n\n", "ether2"), (b"1\n", "")]:
+            interactive([*capture, "-i", "?", "-w", root / f"pick-{expected}.pcap"], keys)
+            assert a.started_on == expected, (expected, a.started_on)
+            assert a.settings == initial and a.guard is None
+        a.mutations.clear()
         a.fail_arm=True
         cli(*capture,expected=1)
         assert a.mutations==[] and a.guard is None
@@ -181,16 +209,7 @@ def run():
         a.table["/ip/route/print"] = [{".id":"*B","disabled":"false","dst-address":"192.0.2.0/24"}]
         assert "route *B disabled=false → true" in cli("a","route","off","*B",stderr=True)
         # Exercise the fallback picker and its child CLI with the same fixture device.
-        master, slave = pty.openpty()
-        try:
-            with subprocess.Popen([BINARY, "tui"], stdin=slave, stderr=slave, stdout=subprocess.PIPE,
-                                  text=True, env={**env,"PATH":tmp}) as menu:
-                os.write(master,b"flows\n\n1\nquit\n\n")
-                output, _ = menu.communicate(timeout=15)
-                assert menu.returncode == 0 and "candidate_routes_by_destination" in output
-        finally:
-            os.close(slave)
-            os.close(master)
+        assert "candidate_routes_by_destination" in interactive(["tui", "--legacy"], b"flows\n\n1\nquit\n\n")
         merged=Path(cli("multi","dns","a","b","-t","1").strip())
         meta=json.loads(merged.with_suffix(".json").read_bytes())
         assert len({p["session"] for p in meta["points"]})==2

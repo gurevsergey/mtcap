@@ -1,6 +1,5 @@
-use crate::{
-    choose, config::Config, diagnostics::output, new_file, private_dir, report, token, Opts,
-};
+use crate::cli::{choose, Opts};
+use crate::{config::Config, diagnostics::output, new_file, private_dir, report, token};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
