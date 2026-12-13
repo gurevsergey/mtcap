@@ -18,6 +18,7 @@ jobs:
       - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark libssl-dev pkg-config
       - run: cargo fmt --check && cargo check --locked && cargo clippy --locked --all-targets && cargo test --locked
       - run: cargo build --locked --release && python3 tests/api_tls.py target/release/mtcap && python3 tests/pcap.py target/release/mtcap && python3 -B tests/session.py target/release/mtcap
+      - run: MTCAP_TEST_LOOPBACK=1 python3 -B tests/tui.py target/release/mtcap
       - uses: actions/upload-artifact@v4
         with:
           name: mtcap-linux-x86_64-${{ matrix.toolchain }}

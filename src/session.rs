@@ -214,7 +214,7 @@ impl Hooks for Router<'_> {
     }
 }
 
-fn state_file(device: &str) -> PathBuf {
+pub(crate) fn state_file(device: &str) -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -234,7 +234,7 @@ struct Session {
     saved: BTreeMap<String, String>,
 }
 
-fn device_lock(device: &str) -> Result<fs::File, String> {
+pub(crate) fn device_lock(device: &str) -> Result<fs::File, String> {
     config::validate_device_name(device)?;
     let path = state_file(device);
     private_dir(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -252,6 +252,23 @@ fn device_lock(device: &str) -> Result<fs::File, String> {
         } else {
             format!("cannot lock device: {e}")
         }
+    })?;
+    Ok(f)
+}
+
+// A profile lock alone cannot distinguish aliases behind the same NAT.
+fn source_lock(ip: Ipv4Addr) -> Result<fs::File, String> {
+    let dir = state_file("unused").parent().unwrap().join("receivers");
+    private_dir(&dir).map_err(|e| e.to_string())?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(ip.to_string()))
+        .map_err(|e| e.to_string())?;
+    lock_exclusive(&f, true).map_err(|e| {
+        format!("Cannot reserve TZSP source {ip}. Check NAT or an active session: {e}")
     })?;
     Ok(f)
 }
@@ -310,8 +327,10 @@ fn configured(
     }
 }
 
-pub(crate) fn cmd_capture(mut opts: Opts) -> Result<(), String> {
-    let config = Config::load()?;
+pub(crate) fn cmd_capture(opts: Opts) -> Result<(), String> {
+    capture_with_config(opts, Config::load()?)
+}
+pub(crate) fn capture_with_config(mut opts: Opts, config: Config) -> Result<(), String> {
     let guided = opts.positional.is_empty();
     let device = pick_device(&config, opts.positional.first())?.clone();
     let preset = pick_preset(&config, opts.positional.get(1), guided)?.clone();
@@ -352,7 +371,14 @@ pub(crate) fn cmd_capture(mut opts: Opts) -> Result<(), String> {
     let target = configured(&device.stream_to, api.local_ip(), "this computer's address")?;
     let source = configured(&device.source, api.peer_ip(), "the router's address")?;
 
+    let _source_lock = source_lock(source)?;
     let (changes, notes) = plan(&current, &preset, &opts, target);
+    if opts.monitor && notes.iter().any(|s| s.contains("skipped")) {
+        return Err(notes.join(", "));
+    }
+    if crate::STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("start cancelled".into());
+    }
     let mut saved: BTreeMap<String, String> = changes
         .keys()
         .map(|k| (k.clone(), current.get(k).cloned().unwrap_or_default()))
@@ -454,6 +480,7 @@ pub(crate) fn cmd_listen(opts: Opts) -> Result<(), String> {
     let source: Ipv4Addr = address
         .parse()
         .map_err(|_| "listen needs an IPv4 address")?;
+    let _source_lock = source_lock(source)?;
     let preset = pick_preset(&config, opts.positional.get(2), false)?.clone();
     let save = record::save_path(&opts, &format!("listen-{address}"));
     let (stats, result) = record::capture(

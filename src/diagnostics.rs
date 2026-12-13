@@ -63,7 +63,7 @@ pub fn flows(opts: Opts) -> Result<(), String> {
     for family in ["ip", "ipv6"] {
         let path = |menu: &str| format!("/{family}/{menu}/print");
         tracked.extend(table(&mut api,&path("firewall/connection"),
-            "protocol,src-address,dst-address,src-port,dst-port,reply-src-address,reply-dst-address,reply-src-port,reply-dst-port,connection-mark,srcnat,dstnat,fasttrack,hw-offload,tcp-state,orig-bytes,repl-bytes",&mut unknown));
+            "protocol,src-address,dst-address,src-port,dst-port,reply-src-address,reply-dst-address,reply-src-port,reply-dst-port,connection-mark,srcnat,dstnat,fasttrack,hw-offload,tcp-state,orig-bytes,repl-bytes,orig-packets,repl-packets,timeout",&mut unknown));
         let mangle=table(&mut api,&path("firewall/mangle"),".id,chain,action,connection-mark,new-routing-mark,new-connection-mark,passthrough,disabled,src-address,dst-address,in-interface,out-interface,jump-target,protocol,routing-mark",&mut unknown);
         let routes=table(&mut api,&path("route"),"dst-address,routing-table,routing-mark,active,gateway,immediate-gw,gateway-status,ecmp,distance",&mut unknown);
         rules.push(json!({"family":family,"mangle_in_router_order":mangle}));

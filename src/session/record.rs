@@ -176,7 +176,21 @@ pub(super) fn capture(
         let until = limit.map_or("until stopped".to_string(), |s| format!("for up to {s} s"));
         eprintln!("mtcap: capturing from {source} on {interface} {until}; Ctrl-C to stop");
     }
+    let mut updated = Instant::now() - Duration::from_secs(1);
     while result.is_ok() && !STOP.load(Ordering::SeqCst) {
+        if opts.monitor && updated.elapsed() >= Duration::from_millis(500) {
+            let q = receiver.fragments.lock().unwrap().quality.clone();
+            let _ = writeln!(
+                std::io::stdout(),
+                "{} {} {} {} {}",
+                stats.packets,
+                stored,
+                q.accepted,
+                q.dropped,
+                started.elapsed().as_secs()
+            );
+            updated = Instant::now();
+        }
         if limit.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
             eprintln!("\nmtcap: time limit reached (-t changes it)");
             break;
@@ -285,6 +299,17 @@ pub(super) fn capture(
         || stats.quality.expired > 0
         || stats.quality.unfinished_datagrams > 0
         || (save.is_none() && preview_drops > 0);
+    if opts.monitor {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{} {} {} {} {}",
+            stats.packets,
+            stored,
+            stats.quality.accepted,
+            stats.quality.dropped,
+            started.elapsed().as_secs()
+        );
+    }
     drop(pipe); // end of capture for the viewer
     if preview_drops > 0 {
         eprintln!("preview skipped {preview_drops} frames");

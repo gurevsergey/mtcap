@@ -22,7 +22,10 @@ mtcap report [file.pcap]    summary of a capture (the latest one by default)
 mtcap show [file] [preset]  a saved capture in the terminal, laid out like a live one;
                             a preset filters the view; pipe into `less -R` for long ones
 
-mtcap tui                   terminal picker for devices, profiles, diagnostics and reports
+mtcap tui [device]          interactive workspace (Ctrl+P routers, ? help)
+mtcap tui --pcap FILE       inspect a saved capture
+mtcap tui --demo            offline demo with the bundled PCAP
+mtcap tui --legacy          classic terminal picker
 mtcap flows|conns <device>  original/reply tuples, policy and candidate routes; actual path unknown
 mtcap doctor <pcap|device>  frame evidence or link status; --src IP --dst IP, optional --probe on a device
 mtcap doctor --check-deps   inspect local dependencies
@@ -125,6 +128,7 @@ pub(crate) struct Opts {
     pub(crate) no_save: bool,
     pub(crate) raw: bool,
     pub(crate) no_names: bool,
+    pub(crate) monitor: bool,
     /// An extra display filter for the view, on top of the preset's.
     pub(crate) filter: Option<String>,
     pub(crate) wide: bool,
@@ -161,6 +165,7 @@ pub(crate) fn parse_args(args: Vec<String>) -> Result<Opts, String> {
         no_save: false,
         raw: false,
         no_names: false,
+        monitor: false,
         filter: None,
         wide: false,
         yes: false,

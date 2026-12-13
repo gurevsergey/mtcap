@@ -209,7 +209,7 @@ def run():
         a.table["/ip/route/print"] = [{".id":"*B","disabled":"false","dst-address":"192.0.2.0/24"}]
         assert "route *B disabled=false → true" in cli("a","route","off","*B",stderr=True)
         # Exercise the fallback picker and its child CLI with the same fixture device.
-        assert "candidate_routes_by_destination" in interactive(["tui"], b"flows\n\n1\nquit\n\n")
+        assert "candidate_routes_by_destination" in interactive(["tui", "--legacy"], b"flows\n\n1\nquit\n\n")
         merged=Path(cli("multi","dns","a","b","-t","1").strip())
         meta=json.loads(merged.with_suffix(".json").read_bytes())
         assert len({p["session"] for p in meta["points"]})==2

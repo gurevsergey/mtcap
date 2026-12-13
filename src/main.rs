@@ -12,6 +12,7 @@ mod multi;
 mod report;
 mod secret;
 mod session;
+mod tui;
 mod view;
 
 use api::{Api, Row};
@@ -620,6 +621,13 @@ fn main() {
     // SIGINT, SIGTERM, SIGHUP: finish the loop and restore the router
     for sig in [2, 15, 1] {
         unsafe { signal(sig, on_signal) };
+    }
+    if args.first().is_some_and(|a| a == "tui") {
+        if let Err(e) = tui::run(&args[1..]) {
+            eprintln!("mtcap: {}", tui::clean(&e));
+            std::process::exit(1);
+        }
+        return;
     }
     let opts = cli::parse_args(args).unwrap_or_else(|e| {
         eprintln!("mtcap: {e}");

@@ -1,0 +1,49 @@
+# ~/.config/mtcap/tui.toml
+# The TUI rewrites this file on normal exit. Keep credentials in the keyring.
+theme = "dark"
+mouse = true
+sidebar = true
+width = 26
+lower = 36
+layout = 1
+fps = 20
+buffer = 50000
+last = "home"
+favorites = ["home"]
+recent = []
+commands = []
+filters = ["dns", "tcp.flags.syn == 1"]
+saved = ["dns.flags.rcode != 0", "icmp || icmpv6"]
+
+[groups]
+home = "West"
+office = "HQ"
+
+[tags]
+home = "lab test"
+office = "core production"
+
+[keys]
+B = "previous"
+P = "packets"
+S = "stats"
+L = "l2"
+
+[columns]
+No = 6
+Time = 10
+Source = 16
+SPort = 6
+Destination = 16
+DPort = 6
+Proto = 7
+Len = 5
+Info = 140
+Point = 0
+Dir = 0
+
+[colors]
+DNS = "Magenta"
+TCP = "LightBlue"
+RST = "Red"
+"~Retrans" = "#ff9840"
