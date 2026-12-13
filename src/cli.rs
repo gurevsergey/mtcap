@@ -380,22 +380,22 @@ pub(crate) fn pick_preset<'a>(
 pub(crate) fn pick_interface(api: &mut Api) -> Result<Option<String>, String> {
     let rows = api.run(&["/interface/print", "=.proplist=name,type,running"])?;
     let mut labels = vec!["(all interfaces)".to_string()];
-    let names: Vec<&String> = rows.iter().filter_map(|r| r.get("name")).collect();
+    let mut names = vec![None];
     for row in &rows {
+        let Some(name) = row.get("name").filter(|n| !n.trim().is_empty()) else {
+            continue;
+        };
         let get = |k: &str| row.get(k).map_or("", String::as_str);
         let state = if get("running") == "true" {
             ""
         } else {
             "  (down)"
         };
-        labels.push(format!("{:24} {}{state}", get("name"), get("type")));
+        labels.push(format!("{name:24} {}{state}", get("type")));
+        names.push(Some(name));
     }
     let i = choose("interface", &labels)?;
-    Ok(if i == 0 {
-        None
-    } else {
-        names.get(i - 1).map(|n| n.to_string())
-    })
+    Ok(names[i].cloned())
 }
 
 pub(crate) fn run(opts: Opts) -> Result<(), String> {
